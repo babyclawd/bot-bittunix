@@ -168,12 +168,19 @@ class AutoOptimizer:
             csv_path = self.project_root / "data" / "ETHUSDT_15m_90d.csv"
             if csv_path.exists():
                 df_saved = pd.read_csv(csv_path, index_col=0, parse_dates=True)
+                # Normalize timezones — remove tz info for consistency
+                if df_saved.index.tz is not None:
+                    df_saved.index = df_saved.index.tz_localize(None)
                 if len(df_fresh) > 0:
+                    if df_fresh.index.tz is not None:
+                        df_fresh.index = df_fresh.index.tz_localize(None)
                     df = pd.concat([df_saved, df_fresh])
                     df = df[~df.index.duplicated(keep="last")].sort_index()
                 else:
                     df = df_saved
             elif len(df_fresh) > 0:
+                if df_fresh.index.tz is not None:
+                    df_fresh.index = df_fresh.index.tz_localize(None)
                 df = df_fresh
             else:
                 logger.error("No candle data available")
