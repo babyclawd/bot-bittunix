@@ -1,0 +1,20 @@
+# Secrets
+.env
+
+# Logs
+logs/
+
+# Data files (large CSVs, DB)
+data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# Claude internal
+.claude/
