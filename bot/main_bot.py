@@ -13,6 +13,7 @@ Live trading loop:
 import time
 import logging
 import sys
+import threading
 from pathlib import Path
 from typing import Optional, Dict
 from datetime import datetime, timezone
@@ -34,6 +35,7 @@ from bot.indicators import apply_all_indicators
 from bot.strategy import StrategyEngine, Signal, TradeSignal
 from bot.risk_manager import RiskManager
 from bot.telegram_notifier import TelegramBot
+from bot.optimizer import AutoOptimizer, HAS_OPTUNA
 
 
 # ── Logging setup ───────────────────────────────────────
@@ -80,11 +82,17 @@ class TradingBot:
         # Status report timer
         self.last_status_report: float = 0
 
+        # Auto-optimizer
+        self.optimizer = AutoOptimizer(bot_instance=self) if HAS_OPTUNA else None
+        self.last_optimization_date: Optional[str] = None
+        self._optimization_thread: Optional[threading.Thread] = None
+
         # Wire up Telegram commands
         self.telegram.on_stop = self._cmd_stop
         self.telegram.on_pause = self._cmd_pause
         self.telegram.on_start = self._cmd_start
         self.telegram.on_status = self._cmd_status
+        self.telegram.on_optimize = self._cmd_optimize
 
     # ── Telegram Command Handlers ─────────────────────────
 
@@ -376,6 +384,56 @@ class TradingBot:
 
         self.current_position = None
 
+    # ── Optimization Commands ──────────────────────────────
+
+    def _cmd_optimize(self):
+        """Handle /optimize — force optimization now."""
+        if not self.optimizer:
+            self.telegram.send("Optuna no instalado — optimizacion no disponible")
+            return
+        if self._optimization_thread and self._optimization_thread.is_alive():
+            self.telegram.send("Optimizacion ya en curso...")
+            return
+        self.telegram.send("\U0001F9EC Lanzando optimizacion manual...")
+        self._optimization_thread = threading.Thread(
+            target=self.optimizer.run_optimization,
+            daemon=True,
+            name="optimizer-manual",
+        )
+        self._optimization_thread.start()
+
+    def _check_optimization_time(self):
+        """Check if it's time for nightly optimization (3:00 AM UTC)."""
+        if not self.optimizer:
+            return
+
+        now_utc = datetime.now(timezone.utc)
+        today_str = now_utc.strftime("%Y-%m-%d")
+
+        # Already optimized today?
+        if self.last_optimization_date == today_str:
+            return
+
+        # Is it 3:00 AM UTC? (allow 3:00-3:05 window)
+        if now_utc.hour == 3 and now_utc.minute < 5:
+            # Don't run while in a position
+            if self.current_position is not None:
+                logger.debug("Optimization deferred — position open")
+                return
+
+            # Don't run if already running
+            if self._optimization_thread and self._optimization_thread.is_alive():
+                return
+
+            logger.info("Launching nightly optimization...")
+            self.last_optimization_date = today_str
+            self._optimization_thread = threading.Thread(
+                target=self.optimizer.run_optimization,
+                daemon=True,
+                name="optimizer-nightly",
+            )
+            self._optimization_thread.start()
+
     # ── Periodic Status Report ────────────────────────────
 
     def _maybe_send_status(self):
@@ -408,6 +466,9 @@ class TradingBot:
 
             # Periodic status report
             self._maybe_send_status()
+
+            # Check if nightly optimization should run
+            self._check_optimization_time()
 
             # Check if bot is paused
             if self.paused:

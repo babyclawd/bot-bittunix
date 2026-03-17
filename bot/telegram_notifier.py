@@ -43,6 +43,7 @@ class TelegramBot:
         self.on_pause: Optional[Callable] = None
         self.on_start: Optional[Callable] = None
         self.on_status: Optional[Callable] = None
+        self.on_optimize: Optional[Callable] = None
 
     # ── Send message ──────────────────────────────────────
 
@@ -137,13 +138,20 @@ class TelegramBot:
             else:
                 self.send("\U0001F4CA Bot activo, sin info de estado disponible.")
 
+        elif cmd == "/optimize":
+            if self.on_optimize:
+                self.on_optimize()
+            else:
+                self.send("\U0001F9EC Optimizacion no disponible")
+
         elif cmd.startswith("/"):
             self.send(
                 "\U0001F4CB <b>Comandos disponibles:</b>\n"
                 "/start — Reanudar trading\n"
                 "/pause — Pausar (no abre trades)\n"
                 "/stop — Apagar bot completamente\n"
-                "/status — Estado actual del bot"
+                "/status — Estado actual del bot\n"
+                "/optimize — Forzar optimizacion ahora"
             )
 
     # ── Formatted Notifications ───────────────────────────

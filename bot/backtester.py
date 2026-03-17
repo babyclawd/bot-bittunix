@@ -125,14 +125,19 @@ class Backtester:
         slippage: float = BACKTEST_SLIPPAGE,
         leverage: int = LEVERAGE,
         skip_weekends: bool = False,
+        config_overrides: dict = None,
     ):
         self.initial_capital = initial_capital
         self.commission = commission
         self.slippage = slippage
         self.leverage = leverage
         self.skip_weekends = skip_weekends
+        self.config_overrides = config_overrides or {}
+        # Override leverage if specified
+        if "LEVERAGE" in self.config_overrides:
+            self.leverage = self.config_overrides["LEVERAGE"]
         self.strategy = StrategyEngine()
-        self.risk_manager = RiskManager(leverage=leverage)
+        self.risk_manager = RiskManager(leverage=self.leverage)
 
     def _apply_slippage(self, price: float, side: str) -> float:
         if side == "BUY":
@@ -143,6 +148,17 @@ class Backtester:
         return notional * self.commission
 
     def run(self, df_15m: pd.DataFrame) -> BacktestResult:
+        """Run backtest, applying config overrides if set."""
+        from bot.config import set_param_overrides, clear_param_overrides
+        if self.config_overrides:
+            set_param_overrides(self.config_overrides)
+        try:
+            return self._run_internal(df_15m)
+        finally:
+            if self.config_overrides:
+                clear_param_overrides()
+
+    def _run_internal(self, df_15m: pd.DataFrame) -> BacktestResult:
         result = BacktestResult(initial_capital=self.initial_capital)
         capital = self.initial_capital
         peak_capital = capital
@@ -567,13 +583,21 @@ class Backtester:
             # Track peak
             peak_capital = max(peak_capital, capital)
 
-            # ── Weekend filter: configurable via SKIP_WEEKENDS ──
-            is_weekend = False
-            if self.skip_weekends and isinstance(current_time, pd.Timestamp):
-                is_weekend = current_time.dayofweek >= 5  # 5=Sat, 6=Sun
+            # ── Day filter: configurable via config_overrides or SKIP_DAYS ──
+            skip_day = False
+            if isinstance(current_time, pd.Timestamp):
+                skip_days_list = self.config_overrides.get("SKIP_DAYS", None)
+                if skip_days_list is None:
+                    from bot.config import SKIP_DAYS
+                    skip_days_list = SKIP_DAYS
+                if current_time.dayofweek in skip_days_list:
+                    skip_day = True
+                # Legacy skip_weekends support
+                if self.skip_weekends and current_time.dayofweek >= 5:
+                    skip_day = True
 
             # ── New signals ──
-            if not in_position and cooldown_bars <= 0 and not circuit_active and not is_weekend:
+            if not in_position and cooldown_bars <= 0 and not circuit_active and not skip_day:
                 signal = self.strategy.generate_signal(slice_4h, slice_1h, slice_15m)
 
                 if signal.is_valid:

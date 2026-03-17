@@ -48,6 +48,7 @@ from bot.config import (
     TP1_CLOSE_PCT, TP2_CLOSE_PCT,
     ADX_TREND_THRESHOLD,
     STOCH_RSI_OVERSOLD, STOCH_RSI_OVERBOUGHT,
+    get_param,
 )
 from bot.indicators import apply_all_indicators
 
@@ -144,11 +145,11 @@ class StrategyEngine:
         # EMA alignment
         if ema_f > ema_m > ema_s:
             trend = TrendState.BULLISH
-            score += 1.5
+            score += get_param("WEIGHT_EMA_ALIGNMENT", 1.5)
             reasons.append("4H EMA bullish alignment (8>21>50)")
         elif ema_f < ema_m < ema_s:
             trend = TrendState.BEARISH
-            score += 1.5
+            score += get_param("WEIGHT_EMA_ALIGNMENT", 1.5)
             reasons.append("4H EMA bearish alignment (8<21<50)")
         else:
             trend = TrendState.RANGING
@@ -157,10 +158,10 @@ class StrategyEngine:
 
         # ADX trend strength — CRITICAL filter
         if adx and adx > ADX_TREND_THRESHOLD:
-            score += 1.5
+            score += get_param("WEIGHT_ADX", 1.5)
             reasons.append(f"4H ADX {adx:.1f} confirms strong trend")
         elif adx and adx > 15:
-            score += 0.5
+            score += get_param("WEIGHT_ADX", 1.5) * 0.33
             reasons.append(f"4H ADX {adx:.1f} moderate trend")
         else:
             # Weak trend — downgrade to ranging
@@ -171,18 +172,18 @@ class StrategyEngine:
         # EMA slope confirmation
         slope = last.get("ema_slow_slope", 0)
         if slope and trend == TrendState.BULLISH and slope > 0:
-            score += 0.5
+            score += get_param("WEIGHT_EMA_SLOPE", 0.5)
             reasons.append(f"4H EMA50 slope positive ({slope:.3f}%)")
         elif slope and trend == TrendState.BEARISH and slope < 0:
-            score += 0.5
+            score += get_param("WEIGHT_EMA_SLOPE", 0.5)
             reasons.append(f"4H EMA50 slope negative ({slope:.3f}%)")
 
         # Price position relative to EMAs
         if trend == TrendState.BULLISH and last["close"] > ema_s:
-            score += 0.5
+            score += get_param("WEIGHT_PRICE_VS_EMA", 0.5)
             reasons.append("4H price above EMA50")
         elif trend == TrendState.BEARISH and last["close"] < ema_s:
-            score += 0.5
+            score += get_param("WEIGHT_PRICE_VS_EMA", 0.5)
             reasons.append("4H price below EMA50")
 
         return trend, score, reasons
@@ -203,62 +204,62 @@ class StrategyEngine:
         if macd_hist and macd_hist_prev:
             if trend == TrendState.BULLISH:
                 if macd_hist > 0:
-                    score += 1.0
+                    score += get_param("WEIGHT_MACD_POSITIVE", 1.0)
                     reasons.append("1H MACD histogram positive")
                 if macd_hist > macd_hist_prev:
-                    score += 0.5
+                    score += get_param("WEIGHT_MACD_INCREASING", 0.5)
                     reasons.append("1H MACD histogram increasing")
             elif trend == TrendState.BEARISH:
                 if macd_hist < 0:
-                    score += 1.0
+                    score += get_param("WEIGHT_MACD_POSITIVE", 1.0)
                     reasons.append("1H MACD histogram negative")
                 if macd_hist < macd_hist_prev:
-                    score += 0.5
+                    score += get_param("WEIGHT_MACD_INCREASING", 0.5)
                     reasons.append("1H MACD histogram decreasing")
 
         # RSI momentum (healthy zone, not exhausted)
         rsi = last["rsi"]
         if trend == TrendState.BULLISH:
             if 40 < rsi < RSI_UPPER_FILTER:
-                score += 0.5
+                score += get_param("WEIGHT_RSI", 0.5)
                 reasons.append(f"1H RSI {rsi:.1f} in healthy bullish zone")
             elif rsi <= RSI_OVERSOLD + 5:
-                score += 1.0
+                score += get_param("WEIGHT_RSI_EXTREME", 1.0)
                 reasons.append(f"1H RSI {rsi:.1f} oversold — reversal opportunity")
         elif trend == TrendState.BEARISH:
             if RSI_LOWER_FILTER < rsi < 60:
-                score += 0.5
+                score += get_param("WEIGHT_RSI", 0.5)
                 reasons.append(f"1H RSI {rsi:.1f} in healthy bearish zone")
             elif rsi >= RSI_OVERBOUGHT - 5:
-                score += 1.0
+                score += get_param("WEIGHT_RSI_EXTREME", 1.0)
                 reasons.append(f"1H RSI {rsi:.1f} overbought — reversal opportunity")
 
         # Bollinger Band position
         bb_pctb = last.get("bb_pctb", 0.5)
         if bb_pctb:
             if trend == TrendState.BULLISH and 0.3 < bb_pctb < 0.8:
-                score += 0.5
+                score += get_param("WEIGHT_BOLLINGER", 0.5)
                 reasons.append(f"1H BB %B {bb_pctb:.2f} — room to run up")
             elif trend == TrendState.BEARISH and 0.2 < bb_pctb < 0.7:
-                score += 0.5
+                score += get_param("WEIGHT_BOLLINGER", 0.5)
                 reasons.append(f"1H BB %B {bb_pctb:.2f} — room to run down")
 
         # V2: RSI divergence (high value signal)
         rsi_bull_div = last.get("rsi_bull_div", False)
         rsi_bear_div = last.get("rsi_bear_div", False)
         if trend == TrendState.BULLISH and rsi_bull_div:
-            score += 1.0
+            score += get_param("WEIGHT_RSI_DIVERGENCE", 1.0)
             reasons.append("1H bullish RSI divergence detected")
         elif trend == TrendState.BEARISH and rsi_bear_div:
-            score += 1.0
+            score += get_param("WEIGHT_RSI_DIVERGENCE", 1.0)
             reasons.append("1H bearish RSI divergence detected")
 
         # SMC: Break of Structure
         if trend == TrendState.BULLISH and last.get("bos", 0) == 1:
-            score += 0.5
+            score += get_param("WEIGHT_BOS", 0.5)
             reasons.append("1H bullish Break of Structure")
         elif trend == TrendState.BEARISH and last.get("bos", 0) == -1:
-            score += 0.5
+            score += get_param("WEIGHT_BOS", 0.5)
             reasons.append("1H bearish Break of Structure")
 
         return score, reasons
@@ -293,37 +294,37 @@ class StrategyEngine:
             # Stochastic RSI crossing up from oversold — key timing signal
             if stoch_k < 50 and stoch_k > prev_stoch_k:
                 if prev_stoch_k <= STOCH_RSI_OVERSOLD + 10:
-                    score += 2.0
+                    score += get_param("WEIGHT_STOCHRSI_BOUNCE", 2.0)
                     reasons.append(f"15M StochRSI bouncing from oversold ({stoch_k:.0f})")
                 elif stoch_k > stoch_d and prev_stoch_k <= prev_stoch_d:
-                    score += 1.5
+                    score += get_param("WEIGHT_STOCHRSI_CROSS", 1.5)
                     reasons.append(f"15M StochRSI K crossed above D ({stoch_k:.0f}>{stoch_d:.0f})")
                 else:
-                    score += 0.5
+                    score += get_param("WEIGHT_STOCHRSI_TURN", 0.5)
                     reasons.append(f"15M StochRSI turning up ({stoch_k:.0f})")
 
             # Pullback to EMA zone
             ema_zone_top = ema_m * 1.003
             ema_zone_bot = ema_s * 0.997
             if ema_zone_bot <= price <= ema_zone_top:
-                score += 1.0
+                score += get_param("WEIGHT_EMA_PULLBACK", 1.0)
                 reasons.append("15M price in EMA pullback zone (bullish)")
 
             # V2: VWAP support for longs
             if vwap and price >= vwap * 0.998 and price <= vwap * 1.005:
-                score += 0.5
+                score += get_param("WEIGHT_VWAP", 0.5)
                 reasons.append(f"15M price near VWAP support ({vwap:.2f})")
 
             # EMA fast crossing up
             if prev["ema_fast"] <= prev["ema_mid"] and last["ema_fast"] > last["ema_mid"]:
-                score += 0.5
+                score += get_param("WEIGHT_EMA_CROSS", 0.5)
                 reasons.append("15M EMA8 crossed above EMA21")
 
             # MACD histogram turning positive on 15M
             macd_h = last.get("macd_hist", 0)
             macd_h_prev = last.get("macd_hist_prev", 0)
             if macd_h and macd_h_prev and macd_h > macd_h_prev and macd_h > 0:
-                score += 0.5
+                score += get_param("WEIGHT_MACD_15M", 0.5)
                 reasons.append("15M MACD histogram positive & increasing")
 
             # Order Block confluence
@@ -331,17 +332,17 @@ class StrategyEngine:
             ob_bot = last.get("ob_bull_bottom", np.nan)
             if not np.isnan(ob_top) and not np.isnan(ob_bot):
                 if ob_bot <= price <= ob_top:
-                    score += 0.5
+                    score += get_param("WEIGHT_ORDER_BLOCKS", 0.5)
                     reasons.append("15M price in bullish Order Block")
 
             # V2: Momentum confirmation
             if momentum > 20:
-                score += 0.5
+                score += get_param("WEIGHT_MOMENTUM", 0.5)
                 reasons.append(f"15M momentum bullish ({momentum:.0f})")
 
             # Multi-Target SL/TP (V2)
-            entry_data["sl"] = price - (atr * ATR_SL_MULTIPLIER)
-            entry_data["tp1"] = price + (atr * ATR_TP1_MULTIPLIER)
+            entry_data["sl"] = price - (atr * get_param("ATR_SL_MULTIPLIER", 2.5))
+            entry_data["tp1"] = price + (atr * get_param("ATR_TP1_MULTIPLIER", 1.3))
             entry_data["tp2"] = price + (atr * ATR_TP2_MULTIPLIER)
 
         elif trend == TrendState.BEARISH:
@@ -350,37 +351,37 @@ class StrategyEngine:
             # Stochastic RSI crossing down from overbought
             if stoch_k > 50 and stoch_k < prev_stoch_k:
                 if prev_stoch_k >= STOCH_RSI_OVERBOUGHT - 10:
-                    score += 2.0
+                    score += get_param("WEIGHT_STOCHRSI_BOUNCE", 2.0)
                     reasons.append(f"15M StochRSI dropping from overbought ({stoch_k:.0f})")
                 elif stoch_k < stoch_d and prev_stoch_k >= prev_stoch_d:
-                    score += 1.5
+                    score += get_param("WEIGHT_STOCHRSI_CROSS", 1.5)
                     reasons.append(f"15M StochRSI K crossed below D ({stoch_k:.0f}<{stoch_d:.0f})")
                 else:
-                    score += 0.5
+                    score += get_param("WEIGHT_STOCHRSI_TURN", 0.5)
                     reasons.append(f"15M StochRSI turning down ({stoch_k:.0f})")
 
             # Pullback to EMA zone
             ema_zone_bot = ema_m * 0.997
             ema_zone_top = ema_s * 1.003
             if ema_zone_bot <= price <= ema_zone_top:
-                score += 1.0
+                score += get_param("WEIGHT_EMA_PULLBACK", 1.0)
                 reasons.append("15M price in EMA pullback zone (bearish)")
 
             # V2: VWAP resistance for shorts
             if vwap and price <= vwap * 1.002 and price >= vwap * 0.995:
-                score += 0.5
+                score += get_param("WEIGHT_VWAP", 0.5)
                 reasons.append(f"15M price near VWAP resistance ({vwap:.2f})")
 
             # EMA fast crossing down
             if prev["ema_fast"] >= prev["ema_mid"] and last["ema_fast"] < last["ema_mid"]:
-                score += 0.5
+                score += get_param("WEIGHT_EMA_CROSS", 0.5)
                 reasons.append("15M EMA8 crossed below EMA21")
 
             # MACD histogram turning negative
             macd_h = last.get("macd_hist", 0)
             macd_h_prev = last.get("macd_hist_prev", 0)
             if macd_h and macd_h_prev and macd_h < macd_h_prev and macd_h < 0:
-                score += 0.5
+                score += get_param("WEIGHT_MACD_15M", 0.5)
                 reasons.append("15M MACD histogram negative & decreasing")
 
             # Order Block confluence
@@ -388,23 +389,23 @@ class StrategyEngine:
             ob_bot = last.get("ob_bear_bottom", np.nan)
             if not np.isnan(ob_top) and not np.isnan(ob_bot):
                 if ob_bot <= price <= ob_top:
-                    score += 0.5
+                    score += get_param("WEIGHT_ORDER_BLOCKS", 0.5)
                     reasons.append("15M price in bearish Order Block")
 
             # V2: Momentum confirmation
             if momentum < -20:
-                score += 0.5
+                score += get_param("WEIGHT_MOMENTUM", 0.5)
                 reasons.append(f"15M momentum bearish ({momentum:.0f})")
 
             # Multi-Target SL/TP (V2)
-            entry_data["sl"] = price + (atr * ATR_SL_MULTIPLIER)
-            entry_data["tp1"] = price - (atr * ATR_TP1_MULTIPLIER)
+            entry_data["sl"] = price + (atr * get_param("ATR_SL_MULTIPLIER", 2.5))
+            entry_data["tp1"] = price - (atr * get_param("ATR_TP1_MULTIPLIER", 1.3))
             entry_data["tp2"] = price - (atr * ATR_TP2_MULTIPLIER)
 
         # Volume confirmation
         rel_vol = last.get("rel_volume", 1.0)
         if rel_vol and rel_vol > 1.1:
-            score += 0.5
+            score += get_param("WEIGHT_VOLUME", 0.5)
             reasons.append(f"15M volume above average ({rel_vol:.1f}x)")
 
         entry_data["atr"] = atr
@@ -459,12 +460,13 @@ class StrategyEngine:
             signal.momentum = entry_data.get("momentum", 0)
 
         # Final validation
-        if signal.score < self.SCORE_THRESHOLD:
+        min_score = get_param("MIN_SIGNAL_SCORE", self.SCORE_THRESHOLD)
+        if signal.score < min_score:
             signal.direction = Signal.NEUTRAL
             signal.reasons.append(
-                f"SKIP: Score {signal.score:.1f}/{signal.max_score} below threshold {self.SCORE_THRESHOLD}"
+                f"SKIP: Score {signal.score:.1f}/{signal.max_score} below threshold {min_score}"
             )
-        elif direction != Signal.NEUTRAL and signal.risk_reward < MIN_RR_RATIO:
+        elif direction != Signal.NEUTRAL and signal.risk_reward < get_param("MIN_RR_RATIO", MIN_RR_RATIO):
             signal.reasons.append(
                 f"SKIP: R:R {signal.risk_reward:.2f} below minimum {MIN_RR_RATIO}"
             )

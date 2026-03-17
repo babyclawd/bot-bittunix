@@ -130,6 +130,39 @@ SMC_OB_THRESHOLD = 0.5
 FVG_MIN_GAP_ATR = 0.3
 
 # ─────────────────────────────────────────────
+# Indicator Weights (used by strategy scoring)
+# ─────────────────────────────────────────────
+# Layer 1 — Trend (4H)
+WEIGHT_EMA_ALIGNMENT = 1.5
+WEIGHT_ADX = 1.5
+WEIGHT_EMA_SLOPE = 0.5
+WEIGHT_PRICE_VS_EMA = 0.5
+
+# Layer 2 — Confirmation (1H)
+WEIGHT_MACD_POSITIVE = 1.0
+WEIGHT_MACD_INCREASING = 0.5
+WEIGHT_RSI = 0.5
+WEIGHT_RSI_EXTREME = 1.0
+WEIGHT_BOLLINGER = 0.5
+WEIGHT_RSI_DIVERGENCE = 1.0
+WEIGHT_BOS = 0.5
+
+# Layer 3 — Entry (15M)
+WEIGHT_STOCHRSI_BOUNCE = 2.0
+WEIGHT_STOCHRSI_CROSS = 1.5
+WEIGHT_STOCHRSI_TURN = 0.5
+WEIGHT_EMA_PULLBACK = 1.0
+WEIGHT_VWAP = 0.5
+WEIGHT_EMA_CROSS = 0.5
+WEIGHT_MACD_15M = 0.5
+WEIGHT_ORDER_BLOCKS = 0.5
+WEIGHT_MOMENTUM = 0.5
+WEIGHT_VOLUME = 0.5
+
+# Min signal score threshold
+MIN_SIGNAL_SCORE = 7.0
+
+# ─────────────────────────────────────────────
 # Risk Management — FULL CAPITAL SIZING
 # ─────────────────────────────────────────────
 # Full capital mode: position = capital × leverage / price
@@ -198,3 +231,38 @@ BACKTEST_SLIPPAGE = 0.0002     # 0.02% slippage
 LOG_LEVEL = "INFO"
 LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "bitunix_quant.db"
+
+# ─────────────────────────────────────────────
+# Hot-Reload Support (for auto-optimizer)
+# ─────────────────────────────────────────────
+_OPTIMIZABLE_PARAMS = {}
+
+def get_param(name: str, default=None):
+    """Get parameter value, checking overrides first."""
+    if name in _OPTIMIZABLE_PARAMS:
+        return _OPTIMIZABLE_PARAMS[name]
+    return globals().get(name, default)
+
+def set_param_overrides(params: dict):
+    """Apply parameter overrides from optimizer (hot-reload)."""
+    global _OPTIMIZABLE_PARAMS
+    _OPTIMIZABLE_PARAMS = dict(params)
+
+def clear_param_overrides():
+    """Clear all overrides, revert to file defaults."""
+    global _OPTIMIZABLE_PARAMS
+    _OPTIMIZABLE_PARAMS = {}
+
+def get_all_optimizable():
+    """Return dict of current effective values for all optimizable params."""
+    names = [
+        "ATR_SL_MULTIPLIER", "ATR_TP1_MULTIPLIER", "LEVERAGE", "MIN_RR_RATIO",
+        "MIN_SIGNAL_SCORE",
+        "WEIGHT_EMA_ALIGNMENT", "WEIGHT_ADX", "WEIGHT_EMA_SLOPE", "WEIGHT_PRICE_VS_EMA",
+        "WEIGHT_MACD_POSITIVE", "WEIGHT_MACD_INCREASING", "WEIGHT_RSI", "WEIGHT_RSI_EXTREME",
+        "WEIGHT_BOLLINGER", "WEIGHT_RSI_DIVERGENCE", "WEIGHT_BOS",
+        "WEIGHT_STOCHRSI_BOUNCE", "WEIGHT_STOCHRSI_CROSS", "WEIGHT_STOCHRSI_TURN",
+        "WEIGHT_EMA_PULLBACK", "WEIGHT_VWAP", "WEIGHT_EMA_CROSS", "WEIGHT_MACD_15M",
+        "WEIGHT_ORDER_BLOCKS", "WEIGHT_MOMENTUM", "WEIGHT_VOLUME",
+    ]
+    return {n: get_param(n) for n in names}
