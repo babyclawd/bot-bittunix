@@ -584,20 +584,27 @@ class Backtester:
             peak_capital = max(peak_capital, capital)
 
             # ── Day filter: configurable via config_overrides or SKIP_DAYS ──
-            skip_day = False
+            skip_time = False
             if isinstance(current_time, pd.Timestamp):
                 skip_days_list = self.config_overrides.get("SKIP_DAYS", None)
                 if skip_days_list is None:
                     from bot.config import SKIP_DAYS
                     skip_days_list = SKIP_DAYS
                 if current_time.dayofweek in skip_days_list:
-                    skip_day = True
+                    skip_time = True
                 # Legacy skip_weekends support
                 if self.skip_weekends and current_time.dayofweek >= 5:
-                    skip_day = True
+                    skip_time = True
+                # Hour filter (UTC): skip low-volatility hours
+                skip_hours_list = self.config_overrides.get("SKIP_HOURS", None)
+                if skip_hours_list is None:
+                    from bot.config import SKIP_HOURS
+                    skip_hours_list = SKIP_HOURS
+                if current_time.hour in skip_hours_list:
+                    skip_time = True
 
             # ── New signals ──
-            if not in_position and cooldown_bars <= 0 and not circuit_active and not skip_day:
+            if not in_position and cooldown_bars <= 0 and not circuit_active and not skip_time:
                 signal = self.strategy.generate_signal(slice_4h, slice_1h, slice_15m)
 
                 if signal.is_valid:

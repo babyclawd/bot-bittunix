@@ -206,7 +206,10 @@ LEVERAGE_HIGH_VOL = 3
 # Day-of-Week Filter (EthTop1: skip Mondays)
 # ─────────────────────────────────────────────
 # Days to skip opening new trades (0=Mon, 1=Tue, ..., 6=Sun)
-SKIP_DAYS = [0]  # Skip Monday — backtested: +326% vs +182% without filter
+SKIP_DAYS = []  # Optimizer decides — opera todos los días
+
+# Hours (UTC) to skip opening new trades — optimizer can tune for volatility
+SKIP_HOURS = []  # e.g., [0,1,2,3] to skip low-vol midnight hours
 
 # ─────────────────────────────────────────────
 # Bot Execution
@@ -264,5 +267,6 @@ def get_all_optimizable():
         "WEIGHT_STOCHRSI_BOUNCE", "WEIGHT_STOCHRSI_CROSS", "WEIGHT_STOCHRSI_TURN",
         "WEIGHT_EMA_PULLBACK", "WEIGHT_VWAP", "WEIGHT_EMA_CROSS", "WEIGHT_MACD_15M",
         "WEIGHT_ORDER_BLOCKS", "WEIGHT_MOMENTUM", "WEIGHT_VOLUME",
+        "SKIP_HOURS",
     ]
     return {n: get_param(n) for n in names}

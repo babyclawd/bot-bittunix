@@ -47,7 +47,53 @@ class AutoOptimizer:
         self.db_path = self.project_root / "data" / "optuna_study.db"
         self.history_dir = self.project_root / "configs" / "history"
         self.history_dir.mkdir(parents=True, exist_ok=True)
+        self.active_config_path = self.project_root / "configs" / "active_optimized.json"
         self._running = False
+
+        # Load persisted optimized config on startup
+        self._load_persisted_config()
+
+    # ── Persistence ────────────────────────────────────────
+
+    def _load_persisted_config(self):
+        """Load saved optimized config from disk and apply as hot-reload overrides."""
+        if not self.active_config_path.exists():
+            logger.info("No persisted optimized config — using defaults")
+            return
+
+        try:
+            with open(self.active_config_path, "r") as f:
+                params = json.load(f)
+
+            from bot.config import set_param_overrides
+            set_param_overrides(params)
+
+            skip_h = params.get("SKIP_HOURS", [])
+            skip_str = ", ".join(f"{h}:00" for h in sorted(skip_h)) if skip_h else "ninguna"
+            logger.info(
+                f"Loaded persisted config: SL={params.get('ATR_SL_MULTIPLIER')}, "
+                f"TP={params.get('ATR_TP1_MULTIPLIER')}, Lev={params.get('LEVERAGE')}, "
+                f"Skip hours UTC=[{skip_str}]"
+            )
+        except Exception as e:
+            logger.error(f"Failed to load persisted config: {e}")
+
+    def _persist_config(self, params: Dict):
+        """Save optimized config to disk so it survives restarts."""
+        try:
+            serializable = {}
+            for k, v in params.items():
+                if isinstance(v, (list, tuple)):
+                    serializable[k] = list(v)
+                else:
+                    serializable[k] = v
+
+            with open(self.active_config_path, "w") as f:
+                json.dump(serializable, f, indent=2)
+
+            logger.info(f"Persisted optimized config to {self.active_config_path}")
+        except Exception as e:
+            logger.error(f"Failed to persist config: {e}")
 
     # ── Objective Function ──────────────────────────────────
 
@@ -81,12 +127,12 @@ class AutoOptimizer:
         """Let Optuna suggest all optimizable parameters."""
         params = {}
 
-        # SL/TP
-        params["ATR_SL_MULTIPLIER"] = trial.suggest_float("ATR_SL_MULTIPLIER", 1.0, 5.0, step=0.1)
+        # SL/TP — SL max 2.5 ATR (hard cap), TP flexible
+        params["ATR_SL_MULTIPLIER"] = trial.suggest_float("ATR_SL_MULTIPLIER", 1.0, 2.5, step=0.1)
         params["ATR_TP1_MULTIPLIER"] = trial.suggest_float("ATR_TP1_MULTIPLIER", 0.5, 4.0, step=0.1)
 
-        # Leverage & sizing
-        params["LEVERAGE"] = trial.suggest_int("LEVERAGE", 1, 10)
+        # Leverage — minimum 3x (hard floor)
+        params["LEVERAGE"] = trial.suggest_int("LEVERAGE", 3, 10)
         params["MIN_RR_RATIO"] = trial.suggest_float("MIN_RR_RATIO", 0.1, 1.0, step=0.05)
 
         # Signal threshold
@@ -119,12 +165,25 @@ class AutoOptimizer:
         params["WEIGHT_MOMENTUM"] = trial.suggest_float("WEIGHT_MOMENTUM", 0.0, 2.0, step=0.25)
         params["WEIGHT_VOLUME"] = trial.suggest_float("WEIGHT_VOLUME", 0.0, 2.0, step=0.25)
 
-        # Day filters (each day can be skipped or not)
-        skip_days = []
-        for day_num, day_name in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]):
-            if trial.suggest_categorical(f"SKIP_{day_name}", [True, False]):
-                skip_days.append(day_num)
-        params["SKIP_DAYS"] = skip_days
+        # NO SKIP_DAYS — opera todos los días
+        params["SKIP_DAYS"] = []
+
+        # SKIP_HOURS (UTC) — puede evitar 1 bloque de 4h de baja volatilidad
+        # 6 bloques: 0-3, 4-7, 8-11, 12-15, 16-19, 20-23, o "NONE" (no skip)
+        hour_blocks = {
+            "NONE": [],
+            "H_00_03": list(range(0, 4)),
+            "H_04_07": list(range(4, 8)),
+            "H_08_11": list(range(8, 12)),
+            "H_12_15": list(range(12, 16)),
+            "H_16_19": list(range(16, 20)),
+            "H_20_23": list(range(20, 24)),
+        }
+        chosen_block = trial.suggest_categorical(
+            "SKIP_HOUR_BLOCK",
+            ["NONE", "H_00_03", "H_04_07", "H_08_11", "H_12_15", "H_16_19", "H_20_23"]
+        )
+        params["SKIP_HOURS"] = hour_blocks[chosen_block]
 
         return params
 
@@ -226,10 +285,11 @@ class AutoOptimizer:
     def _run_baseline(self, df_val: pd.DataFrame) -> Tuple[float, Dict]:
         """Run backtest with current config on validation data."""
         from bot.backtester import Backtester
-        from bot.config import get_all_optimizable, LEVERAGE, SKIP_DAYS
+        from bot.config import get_all_optimizable, LEVERAGE, SKIP_DAYS, SKIP_HOURS, get_param
 
         current_params = get_all_optimizable()
-        current_params["SKIP_DAYS"] = list(SKIP_DAYS)
+        current_params["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
+        current_params["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
 
         bt = Backtester(leverage=LEVERAGE, config_overrides=current_params)
         result = bt.run(df_val.copy())
@@ -277,10 +337,11 @@ class AutoOptimizer:
     # ── Apply New Config ────────────────────────────────────
 
     def _apply_new_config(self, params: Dict):
-        """Apply new parameters via hot-reload."""
+        """Apply new parameters via hot-reload + persist to disk."""
         from bot.config import set_param_overrides
         set_param_overrides(params)
-        logger.info(f"New config applied via hot-reload ({len(params)} params)")
+        self._persist_config(params)
+        logger.info(f"New config applied via hot-reload + persisted ({len(params)} params)")
 
     # ── Telegram Notification ───────────────────────────────
 
@@ -290,9 +351,10 @@ class AutoOptimizer:
             return
 
         if applied:
-            from bot.config import get_all_optimizable, SKIP_DAYS
+            from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
             old_params = get_all_optimizable()
-            old_params["SKIP_DAYS"] = list(SKIP_DAYS)
+            old_params["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
+            old_params["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
 
             changes = []
             key_params = ["ATR_SL_MULTIPLIER", "ATR_TP1_MULTIPLIER", "LEVERAGE", "MIN_SIGNAL_SCORE"]
@@ -305,13 +367,12 @@ class AutoOptimizer:
                     else:
                         changes.append(f"   {k}: {old_val} -> {new_val}")
 
-            old_skip = old_params.get("SKIP_DAYS", [])
-            new_skip = new_params.get("SKIP_DAYS", [])
-            if old_skip != new_skip:
-                day_names = {0: "Lun", 1: "Mar", 2: "Mie", 3: "Jue", 4: "Vie", 5: "Sab", 6: "Dom"}
-                old_str = ", ".join(day_names.get(d, str(d)) for d in old_skip) or "ninguno"
-                new_str = ", ".join(day_names.get(d, str(d)) for d in new_skip) or "ninguno"
-                changes.append(f"   Skip: [{old_str}] -> [{new_str}]")
+            old_skip_h = old_params.get("SKIP_HOURS", [])
+            new_skip_h = new_params.get("SKIP_HOURS", [])
+            if old_skip_h != new_skip_h:
+                old_str = ", ".join(f"{h}:00" for h in sorted(old_skip_h)) or "ninguna"
+                new_str = ", ".join(f"{h}:00" for h in sorted(new_skip_h)) or "ninguna"
+                changes.append(f"   Skip horas UTC: [{old_str}] -> [{new_str}]")
 
             changes_text = "\n".join(changes) if changes else "   (cambios menores en pesos)"
 
@@ -346,16 +407,24 @@ class AutoOptimizer:
         params = {}
         for key, value in best_trial.params.items():
             if key.startswith("SKIP_"):
-                continue  # Handle days separately
+                continue  # Handle hour blocks separately
             params[key] = value
 
-        # Reconstruct SKIP_DAYS
-        skip_days = []
-        day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        for i, name in enumerate(day_names):
-            if best_trial.params.get(f"SKIP_{name}", False):
-                skip_days.append(i)
-        params["SKIP_DAYS"] = skip_days
+        # No SKIP_DAYS — opera todos los días
+        params["SKIP_DAYS"] = []
+
+        # Reconstruct SKIP_HOURS from single chosen block
+        hour_blocks = {
+            "NONE": [],
+            "H_00_03": list(range(0, 4)),
+            "H_04_07": list(range(4, 8)),
+            "H_08_11": list(range(8, 12)),
+            "H_12_15": list(range(12, 16)),
+            "H_16_19": list(range(16, 20)),
+            "H_20_23": list(range(20, 24)),
+        }
+        chosen_block = best_trial.params.get("SKIP_HOUR_BLOCK", "NONE")
+        params["SKIP_HOURS"] = hour_blocks.get(chosen_block, [])
 
         return params
 
@@ -420,7 +489,7 @@ class AutoOptimizer:
             logger.info(f"Best params: SL={best_params.get('ATR_SL_MULTIPLIER')}, "
                          f"TP={best_params.get('ATR_TP1_MULTIPLIER')}, "
                          f"Lev={best_params.get('LEVERAGE')}, "
-                         f"Skip={best_params.get('SKIP_DAYS')}")
+                         f"SkipHours={best_params.get('SKIP_HOURS', [])}")
 
             # 5. Validate best config on out-of-sample data
             logger.info("Step 5/5: Validating on out-of-sample data...")
@@ -470,9 +539,10 @@ class AutoOptimizer:
             # 6. Apply if better
             if val_score > baseline_score:
                 logger.info("NEW CONFIG IS BETTER — applying!")
-                from bot.config import get_all_optimizable, SKIP_DAYS
+                from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
                 old_params = get_all_optimizable()
-                old_params["SKIP_DAYS"] = list(SKIP_DAYS)
+                old_params["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
+                old_params["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
                 self._save_config_snapshot(old_params, "before_optimization")
 
                 self._apply_new_config(best_params)

@@ -25,10 +25,10 @@ from bot.config import (
     TIMEFRAMES, INTERVAL_MAP, KLINE_LIMIT,
     LOOP_INTERVAL_SECONDS, PAPER_TRADING,
     LOG_LEVEL, LOG_DIR,
-    TP1_CLOSE_PCT, SKIP_DAYS,
+    TP1_CLOSE_PCT, SKIP_DAYS, SKIP_HOURS,
     STATUS_REPORT_INTERVAL_HOURS,
     ATR_SL_MULTIPLIER, ATR_TP1_MULTIPLIER,
-    IS_COIN_M,
+    IS_COIN_M, get_param,
 )
 from bot.bitunix_client import BitunixClient
 from bot.indicators import apply_all_indicators
@@ -406,7 +406,10 @@ class TradingBot:
         self._optimization_thread.start()
 
     def _check_optimization_time(self):
-        """Check if it's time for nightly optimization (3:00 AM UTC)."""
+        """Check if it's time for nightly optimization (3:00-5:00 AM UTC window).
+
+        Retries every 15 min if position is open, until 5:00 AM UTC.
+        """
         if not self.optimizer:
             return
 
@@ -417,25 +420,27 @@ class TradingBot:
         if self.last_optimization_date == today_str:
             return
 
-        # Is it 3:00 AM UTC? (allow 3:00-3:05 window)
-        if now_utc.hour == 3 and now_utc.minute < 5:
-            # Don't run while in a position
-            if self.current_position is not None:
-                logger.debug("Optimization deferred — position open")
-                return
+        # Window: 3:00 AM - 5:00 AM UTC (retries if position open)
+        if now_utc.hour < 3 or now_utc.hour >= 5:
+            return
 
-            # Don't run if already running
-            if self._optimization_thread and self._optimization_thread.is_alive():
-                return
+        # Don't run if already running
+        if self._optimization_thread and self._optimization_thread.is_alive():
+            return
 
-            logger.info("Launching nightly optimization...")
-            self.last_optimization_date = today_str
-            self._optimization_thread = threading.Thread(
-                target=self.optimizer.run_optimization,
-                daemon=True,
-                name="optimizer-nightly",
-            )
-            self._optimization_thread.start()
+        # Don't run while in a position — will retry in ~15 min
+        if self.current_position is not None:
+            logger.debug("Optimization deferred — position open (will retry until 5 AM UTC)")
+            return
+
+        logger.info("Launching nightly optimization...")
+        self.last_optimization_date = today_str
+        self._optimization_thread = threading.Thread(
+            target=self.optimizer.run_optimization,
+            daemon=True,
+            name="optimizer-nightly",
+        )
+        self._optimization_thread.start()
 
     # ── Periodic Status Report ────────────────────────────
 
@@ -585,8 +590,9 @@ class TradingBot:
                 return  # Don't open new trade same cycle — wait for next
 
             # Day-of-week filter: skip opening NEW trades on configured days
+            active_skip_days = get_param("SKIP_DAYS", SKIP_DAYS)
             current_weekday = now_utc.weekday()
-            if current_weekday in SKIP_DAYS:
+            if current_weekday in active_skip_days:
                 if not self.day_skip_notified:
                     day_name = DAY_NAMES.get(current_weekday, str(current_weekday))
                     logger.info(f"Skip day: {day_name} — no new trades")
@@ -594,6 +600,13 @@ class TradingBot:
                     self.day_skip_notified = True
                 # Sleep longer on skip days without position (save API calls)
                 self._skip_day_sleep = True
+                return
+
+            # Hour filter (UTC): skip low-volatility hours per optimizer
+            active_skip_hours = get_param("SKIP_HOURS", SKIP_HOURS)
+            current_hour_utc = now_utc.hour
+            if current_hour_utc in active_skip_hours:
+                logger.debug(f"Skip hour: {current_hour_utc}:00 UTC — no new trades")
                 return
 
             # Fetch candle data for signal generation
@@ -649,7 +662,9 @@ class TradingBot:
         logger.info(f"  Margin: {MARGIN_COIN}")
         logger.info(f"  Leverage: {LEVERAGE}x")
         logger.info(f"  Mode: {'PAPER' if PAPER_TRADING else 'LIVE'}")
-        logger.info(f"  Skip days: {[DAY_NAMES.get(d, d) for d in SKIP_DAYS]}")
+        active_skip_hours = get_param("SKIP_HOURS", SKIP_HOURS)
+        skip_h_str = ", ".join(f"{h}:00" for h in sorted(active_skip_hours)) if active_skip_hours else "ninguna"
+        logger.info(f"  Skip hours UTC: [{skip_h_str}]")
         logger.info("=" * 50)
 
         # Start Telegram command polling
@@ -660,7 +675,8 @@ class TradingBot:
         self.initial_balance = self.account_balance
         self.week_start_balance = self.account_balance
 
-        skip_str = ", ".join(DAY_NAMES.get(d, str(d)) for d in SKIP_DAYS)
+        active_skip_h = get_param("SKIP_HOURS", SKIP_HOURS)
+        skip_str = ", ".join(f"{h}:00" for h in sorted(active_skip_h)) if active_skip_h else "ninguna"
         bal_str = f"{self.account_balance:.6f} {MARGIN_COIN}" if IS_COIN_M else f"{self.account_balance:,.2f} {MARGIN_COIN}"
         self.telegram.send(
             f"\U0001F680 <b>Bot V3 EthTop1 Started [{contract_type}]</b>\n"
@@ -668,7 +684,7 @@ class TradingBot:
             f"<b>Margin:</b> {MARGIN_COIN}\n"
             f"<b>Leverage:</b> {LEVERAGE}x\n"
             f"<b>Mode:</b> {'PAPER' if PAPER_TRADING else 'LIVE'}\n"
-            f"<b>Skip days:</b> {skip_str}\n"
+            f"<b>Skip hours UTC:</b> [{skip_str}]\n"
             f"<b>Balance:</b> {bal_str}\n"
             f"\n<b>Comandos:</b>\n"
             f"/start — Reanudar\n"
