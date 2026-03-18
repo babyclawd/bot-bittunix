@@ -1,13 +1,17 @@
 """
-Auto-Optimizer Module — Nightly Bayesian Optimization with Optuna.
+Auto-Optimizer Module — Regime-Adaptive Bayesian Optimization with Optuna.
 
-Runs 300 trials each night at 3:00 AM UTC:
+Each night at 3:00 AM UTC:
 1. Downloads fresh 90d candle data
-2. Splits into 70d train + 20d validation (walk-forward)
-3. Optuna optimizes ~25 parameters on training data
-4. Best config validated on out-of-sample data
-5. If validation score > current score -> apply new config
-6. Notifies via Telegram with before/after comparison
+2. Detects current market regime (volatility, trend, momentum)
+3. Finds similar regimes in history and weights training data accordingly
+4. Optuna optimizes ~25 parameters on regime-weighted training data
+5. Best config validated on recent out-of-sample data
+6. If validation score > current score -> apply new config (valid 24h)
+7. Notifies via Telegram with before/after comparison + regime info
+
+Key: The strategy is optimized for CURRENT market conditions, not a generic
+90-day average. Tomorrow the market may change → new optimization adapts.
 """
 import logging
 import time
@@ -94,6 +98,252 @@ class AutoOptimizer:
             logger.info(f"Persisted optimized config to {self.active_config_path}")
         except Exception as e:
             logger.error(f"Failed to persist config: {e}")
+
+    # ── Market Regime Detection ─────────────────────────────
+
+    REGIME_LABELS = {
+        "vol": ["LOW_VOL", "MID_VOL", "HIGH_VOL"],
+        "trend": ["BEARISH", "SIDEWAYS", "BULLISH"],
+        "momentum": ["WEAK", "NEUTRAL", "STRONG"],
+    }
+
+    def _compute_regime_fingerprint(self, df: pd.DataFrame) -> Dict:
+        """Compute a market regime fingerprint from the last ~24h of data.
+
+        Returns dict with normalized features (0-1 scale) plus categorical labels.
+        Used to find similar historical periods.
+        """
+        from bot.indicators import apply_all_indicators
+
+        df_ind = apply_all_indicators(df.copy(), include_smc=False)
+        recent = df_ind.tail(96)  # Last 96 bars = 24h of 15m candles
+
+        if len(recent) < 50:
+            logger.warning(f"Not enough data for regime detection ({len(recent)} bars)")
+            return self._default_fingerprint()
+
+        # 1. Volatility: ATR% percentile over history
+        atr_pct_now = recent["atr_pct"].mean()
+        atr_pct_hist = df_ind["atr_pct"].dropna()
+        vol_percentile = (atr_pct_hist < atr_pct_now).mean() if len(atr_pct_hist) > 0 else 0.5
+
+        # 2. Trend: EMA slope direction + strength
+        if "ema_21" in recent.columns and len(recent) >= 10:
+            ema_slope = (recent["ema_21"].iloc[-1] - recent["ema_21"].iloc[-10]) / recent["ema_21"].iloc[-10]
+        else:
+            ema_slope = 0.0
+        # Normalize to ~0-1 scale (typical range: -0.03 to +0.03)
+        trend_score = np.clip((ema_slope + 0.03) / 0.06, 0, 1)
+
+        # 3. Momentum: ADX strength + RSI position
+        adx_now = recent["adx"].iloc[-1] if "adx" in recent.columns else 25
+        adx_norm = np.clip(adx_now / 50, 0, 1)  # ADX 0-50 → 0-1
+
+        rsi_now = recent["rsi"].iloc[-1] if "rsi" in recent.columns else 50
+        rsi_norm = rsi_now / 100.0  # RSI 0-100 → 0-1
+
+        # 4. Bollinger Band width (market expansion/contraction)
+        bb_width_now = recent["bb_width"].mean() if "bb_width" in recent.columns else 0.02
+        bb_width_hist = df_ind["bb_width"].dropna()
+        bb_percentile = (bb_width_hist < bb_width_now).mean() if len(bb_width_hist) > 0 else 0.5
+
+        # 5. Volume trend
+        if "volume" in recent.columns and len(recent) >= 48:
+            vol_recent = recent["volume"].tail(48).mean()
+            vol_older = recent["volume"].head(48).mean()
+            vol_trend = vol_recent / max(vol_older, 1e-10)
+            vol_trend_norm = np.clip(vol_trend / 2.0, 0, 1)  # 0-2x → 0-1
+        else:
+            vol_trend_norm = 0.5
+
+        # 6. DIRECTIONAL exhaustion: distinguishes overbought vs oversold
+        #    Scale: 0.0 = extreme oversold, 0.5 = neutral, 1.0 = extreme overbought
+        #    This ensures RSI=78 (overbought) NEVER matches RSI=22 (oversold)
+        bb_pctb_now = recent["bb_pctb"].iloc[-1] if "bb_pctb" in recent.columns else 0.5
+        # RSI direction: 0→0.0, 50→0.5, 100→1.0
+        rsi_direction = rsi_now / 100.0
+        # BB position: 0→0.0 (lower band), 0.5→0.5 (middle), 1→1.0 (upper band)
+        bb_direction = float(np.clip(bb_pctb_now, 0, 1))
+        # Combined directional exhaustion (average of RSI + BB position)
+        exhaustion_direction = float(np.clip((rsi_direction + bb_direction) / 2, 0, 1))
+
+        # Exhaustion intensity: how FAR from neutral (0.5)?
+        # 0.0 = perfectly neutral, 1.0 = extreme (either direction)
+        exhaustion_intensity = abs(exhaustion_direction - 0.5) * 2
+
+        # Categorical labels for Telegram reporting
+        vol_label = self.REGIME_LABELS["vol"][min(int(vol_percentile * 3), 2)]
+        trend_label = self.REGIME_LABELS["trend"][min(int(trend_score * 3), 2)]
+        momentum_label = self.REGIME_LABELS["momentum"][min(int(adx_norm * 3), 2)]
+
+        # Exhaustion label with direction
+        if exhaustion_intensity > 0.5:
+            if exhaustion_direction > 0.5:
+                exhaustion_label = "SOBRECOMPRA"   # RSI alto + precio en BB superior
+            else:
+                exhaustion_label = "SOBREVENTA"    # RSI bajo + precio en BB inferior
+        elif exhaustion_intensity > 0.25:
+            if exhaustion_direction > 0.5:
+                exhaustion_label = "ESTIRADO_BULL"  # Tendencia fuerte pero no extrema
+            else:
+                exhaustion_label = "ESTIRADO_BEAR"
+        else:
+            exhaustion_label = "NEUTRAL"
+
+        fingerprint = {
+            # Numeric features (0-1) for similarity matching
+            "vol_percentile": float(vol_percentile),
+            "trend_score": float(trend_score),
+            "adx_norm": float(adx_norm),
+            "rsi_norm": float(rsi_norm),
+            "bb_percentile": float(bb_percentile),
+            "vol_trend": float(vol_trend_norm),
+            "exhaustion_dir": float(exhaustion_direction),
+            # Raw values for logging
+            "atr_pct": float(atr_pct_now),
+            "ema_slope": float(ema_slope),
+            "adx": float(adx_now),
+            "rsi": float(rsi_now),
+            "bb_pctb": float(bb_pctb_now),
+            "exhaustion_intensity": float(exhaustion_intensity),
+            # Labels
+            "vol_label": vol_label,
+            "trend_label": trend_label,
+            "momentum_label": momentum_label,
+            "exhaustion_label": exhaustion_label,
+        }
+        return fingerprint
+
+    def _default_fingerprint(self) -> Dict:
+        """Fallback fingerprint when data is insufficient."""
+        return {
+            "vol_percentile": 0.5, "trend_score": 0.5, "adx_norm": 0.5,
+            "rsi_norm": 0.5, "bb_percentile": 0.5, "vol_trend": 0.5,
+            "exhaustion_dir": 0.5,
+            "atr_pct": 0.0, "ema_slope": 0.0, "adx": 25, "rsi": 50, "bb_pctb": 0.5,
+            "exhaustion_intensity": 0.0,
+            "vol_label": "MID_VOL", "trend_label": "SIDEWAYS",
+            "momentum_label": "NEUTRAL", "exhaustion_label": "NEUTRAL",
+        }
+
+    def _compute_daily_fingerprints(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Compute regime fingerprint for each day in the dataset.
+
+        Returns DataFrame indexed by date with fingerprint columns.
+        """
+        from bot.indicators import apply_all_indicators
+
+        df_ind = apply_all_indicators(df.copy(), include_smc=False)
+
+        # Group by date, compute daily fingerprint
+        daily_fps = []
+        dates = df_ind.index.date
+        unique_dates = sorted(set(dates))
+
+        for date in unique_dates:
+            mask = dates == date
+            day_data = df_ind[mask]
+            if len(day_data) < 20:  # Need at least ~5h of data
+                continue
+
+            # Compute features for this day
+            atr_pct = day_data["atr_pct"].mean() if "atr_pct" in day_data.columns else 0
+            atr_pct_hist = df_ind["atr_pct"].dropna()
+            vol_p = float((atr_pct_hist < atr_pct).mean()) if len(atr_pct_hist) > 0 else 0.5
+
+            if "ema_21" in day_data.columns and len(day_data) >= 10:
+                ema_s = (day_data["ema_21"].iloc[-1] - day_data["ema_21"].iloc[0]) / max(day_data["ema_21"].iloc[0], 1)
+            else:
+                ema_s = 0.0
+            trend_s = float(np.clip((ema_s + 0.03) / 0.06, 0, 1))
+
+            adx_v = float(day_data["adx"].mean()) if "adx" in day_data.columns else 25
+            adx_n = float(np.clip(adx_v / 50, 0, 1))
+
+            rsi_v = float(day_data["rsi"].mean()) if "rsi" in day_data.columns else 50
+            rsi_n = rsi_v / 100.0
+
+            bb_w = float(day_data["bb_width"].mean()) if "bb_width" in day_data.columns else 0.02
+            bb_hist = df_ind["bb_width"].dropna()
+            bb_p = float((bb_hist < bb_w).mean()) if len(bb_hist) > 0 else 0.5
+
+            # Directional exhaustion: 0=extreme oversold, 0.5=neutral, 1=extreme overbought
+            rsi_dir_d = rsi_v / 100.0
+            bb_pctb_d = float(day_data["bb_pctb"].iloc[-1]) if "bb_pctb" in day_data.columns else 0.5
+            bb_dir_d = float(np.clip(bb_pctb_d, 0, 1))
+            exhaustion_dir_d = float(np.clip((rsi_dir_d + bb_dir_d) / 2, 0, 1))
+
+            daily_fps.append({
+                "date": date,
+                "vol_percentile": vol_p,
+                "trend_score": trend_s,
+                "adx_norm": adx_n,
+                "rsi_norm": rsi_n,
+                "bb_percentile": bb_p,
+                "exhaustion_dir": exhaustion_dir_d,
+            })
+
+        return pd.DataFrame(daily_fps).set_index("date") if daily_fps else pd.DataFrame()
+
+    def _compute_similarity_weights(
+        self, current_fp: Dict, daily_fps: pd.DataFrame
+    ) -> Dict:
+        """Compute similarity score between current regime and each historical day.
+
+        Returns dict: {date: weight} where weight ∈ [0.1, 1.0].
+        Similar days get weight ~1.0, dissimilar days get weight ~0.1 (not zero,
+        we still want some data from all conditions to avoid overfitting).
+        """
+        if daily_fps.empty:
+            return {}
+
+        features = ["vol_percentile", "trend_score", "adx_norm", "rsi_norm", "bb_percentile", "exhaustion_dir"]
+        current_vec = np.array([current_fp.get(f, 0.5) for f in features])
+
+        weights = {}
+        for date, row in daily_fps.iterrows():
+            hist_vec = np.array([row.get(f, 0.5) for f in features])
+            # Euclidean distance in 5D normalized space (max possible = sqrt(5) ≈ 2.24)
+            distance = np.linalg.norm(current_vec - hist_vec)
+            # Convert to similarity: 0 distance → 1.0, high distance → 0.1
+            # Using gaussian-like kernel: exp(-distance² * 2)
+            similarity = max(0.1, float(np.exp(-distance ** 2 * 2)))
+            weights[date] = similarity
+
+        return weights
+
+    def _apply_regime_weights_to_data(
+        self, df: pd.DataFrame, day_weights: Dict
+    ) -> pd.DataFrame:
+        """Apply regime similarity weights to training data.
+
+        Duplicates rows from similar-regime days (high weight) to bias
+        the backtest toward conditions similar to the current market.
+        """
+        if not day_weights:
+            return df
+
+        df = df.copy()
+        dates = df.index.date
+
+        # Create weight column
+        df["_regime_weight"] = [day_weights.get(d, 0.1) for d in dates]
+
+        # Strategy: sample bars proportional to weight
+        # Weight 1.0 → keep all bars, weight 0.1 → keep ~10% of bars
+        # Use random sampling with seed for reproducibility
+        rng = np.random.RandomState(42)
+        keep_mask = rng.random(len(df)) < df["_regime_weight"].values
+        # Always keep at least 30% of all data (safety floor)
+        min_bars = int(len(df) * 0.3)
+        if keep_mask.sum() < min_bars:
+            # If not enough, keep all
+            keep_mask[:] = True
+
+        df_weighted = df[keep_mask].copy()
+        df_weighted = df_weighted.drop(columns=["_regime_weight"], errors="ignore")
+
+        return df_weighted
 
     # ── Objective Function ──────────────────────────────────
 
@@ -376,26 +626,60 @@ class AutoOptimizer:
 
             changes_text = "\n".join(changes) if changes else "   (cambios menores en pesos)"
 
+            # Build regime info string
+            regime = getattr(self, "_last_regime", None)
+            if regime:
+                exh = regime.get('exhaustion_label', 'NEUTRAL')
+                exh_emoji = {
+                    "SOBRECOMPRA": "\U0001F534",    # Red circle
+                    "SOBREVENTA": "\U0001F535",      # Blue circle
+                    "ESTIRADO_BULL": "\U0001F7E0",   # Orange circle
+                    "ESTIRADO_BEAR": "\U0001F7E3",   # Purple circle
+                    "NEUTRAL": "\u2705",              # Green check
+                }.get(exh, "\u2705")
+                regime_str = (
+                    f"\U0001F30D <b>Régimen detectado:</b>\n"
+                    f"   {regime['vol_label']} | {regime['trend_label']} | {regime['momentum_label']}\n"
+                    f"   {exh_emoji} Estado: {exh}\n"
+                    f"   ATR%={regime['atr_pct']:.3f} RSI={regime['rsi']:.0f} ADX={regime['adx']:.0f}\n\n"
+                )
+            else:
+                regime_str = ""
+
             msg = (
                 f"\U0001F9EC <b>AUTO-OPTIMIZACION COMPLETADA</b>\n"
                 f"{'=' * 30}\n\n"
+                f"{regime_str}"
                 f"\U0001F4CA <b>Validacion ({self.VALIDATION_DAYS}d, {self.N_TRIALS} trials):</b>\n"
                 f"   Retorno: {old_metrics['return_pct']:+.1f}% -> {new_metrics['return_pct']:+.1f}%\n"
                 f"   WR: {old_metrics['win_rate']:.1f}% -> {new_metrics['win_rate']:.1f}%\n"
                 f"   MaxDD: {old_metrics['max_dd']:.1f}% -> {new_metrics['max_dd']:.1f}%\n"
                 f"   Score: {old_metrics['score']:.3f} -> {new_metrics['score']:.3f}\n\n"
-                f"\U0001F527 <b>Cambios aplicados:</b>\n"
-                f"{changes_text}"
+                f"\U0001F527 <b>Cambios aplicados (válidos 24h):</b>\n"
+                f"{changes_text}\n\n"
+                f"\u23F0 Próxima optimización: mañana 3:00 AM UTC"
             )
         else:
+            regime = getattr(self, "_last_regime", None)
+            if regime:
+                exh = regime.get('exhaustion_label', 'NEUTRAL')
+                regime_str = (
+                    f"\U0001F30D Régimen: {regime['vol_label']} | "
+                    f"{regime['trend_label']} | {regime['momentum_label']} | {exh}\n\n"
+                )
+            else:
+                regime_str = ""
+
             msg = (
                 f"\U0001F9EC <b>OPTIMIZACION NOCTURNA</b>\n"
                 f"{'=' * 30}\n\n"
-                f"\u2705 Config actual sigue siendo optima\n"
+                f"{regime_str}"
+                f"\u2705 Config actual sigue siendo óptima para este régimen\n"
                 f"   Score actual: {old_metrics['score']:.3f}\n"
                 f"   Mejor encontrado: {new_metrics['score']:.3f}\n"
                 f"   Trades validacion: {new_metrics['trades']}\n"
-                f"   Sin cambios aplicados"
+                f"   Sin cambios aplicados\n\n"
+                f"\u23F0 Próxima optimización: mañana 3:00 AM UTC"
             )
 
         self.bot.telegram.send(msg)
@@ -443,42 +727,81 @@ class AutoOptimizer:
         self._running = True
         start_time = time.time()
         logger.info("=" * 50)
-        logger.info("  NIGHTLY AUTO-OPTIMIZATION STARTED")
+        logger.info("  REGIME-ADAPTIVE AUTO-OPTIMIZATION STARTED")
         logger.info(f"  Trials: {self.N_TRIALS}")
         logger.info(f"  Train: {self.TRAIN_DAYS}d / Validation: {self.VALIDATION_DAYS}d")
+        logger.info(f"  Strategy valid for: 24 hours (until next optimization)")
         logger.info("=" * 50)
 
         try:
             # 1. Download fresh data
-            logger.info("Step 1/5: Downloading candle data...")
+            logger.info("Step 1/7: Downloading candle data...")
             df = self._download_candles()
             if df is None or len(df) < 1000:
                 logger.error(f"Insufficient data for optimization ({0 if df is None else len(df)} bars)")
                 return
 
-            # 2. Split data
-            logger.info("Step 2/5: Splitting train/validation data...")
+            # 2. Detect current market regime
+            logger.info("Step 2/7: Detecting current market regime...")
+            current_regime = self._compute_regime_fingerprint(df)
+            self._last_regime = current_regime  # Save for Telegram notification
+            logger.info(
+                f"  Market regime: {current_regime['vol_label']} | "
+                f"{current_regime['trend_label']} | {current_regime['momentum_label']} | "
+                f"{current_regime['exhaustion_label']}"
+            )
+            logger.info(
+                f"  ATR%={current_regime['atr_pct']:.3f}, RSI={current_regime['rsi']:.1f}, "
+                f"ADX={current_regime['adx']:.1f}, EMA slope={current_regime['ema_slope']:+.4f}, "
+                f"ExhaustionDir={current_regime['exhaustion_dir']:.2f} ({current_regime['exhaustion_label']})"
+            )
+
+            # 3. Compute daily fingerprints for all history
+            logger.info("Step 3/7: Computing historical regime fingerprints...")
+            daily_fps = self._compute_daily_fingerprints(df)
+            if not daily_fps.empty:
+                day_weights = self._compute_similarity_weights(current_regime, daily_fps)
+                high_sim = sum(1 for w in day_weights.values() if w > 0.5)
+                logger.info(
+                    f"  {len(day_weights)} historical days analyzed, "
+                    f"{high_sim} days with similar regime (weight > 0.5)"
+                )
+            else:
+                day_weights = {}
+                logger.warning("  Could not compute historical fingerprints — using unweighted data")
+
+            # 4. Split data
+            logger.info("Step 4/7: Splitting train/validation data...")
             df_train, df_val = self._split_data(df)
             if len(df_train) < 500 or len(df_val) < 100:
                 logger.error(f"Not enough data after split (train={len(df_train)}, val={len(df_val)})")
                 return
 
-            # 3. Baseline score
-            logger.info("Step 3/5: Running baseline backtest...")
+            # Apply regime weights to training data
+            df_train_weighted = self._apply_regime_weights_to_data(df_train, day_weights)
+            logger.info(
+                f"  Training data: {len(df_train)} bars -> {len(df_train_weighted)} bars "
+                f"(regime-weighted)"
+            )
+
+            # 5. Baseline score
+            logger.info("Step 5/7: Running baseline backtest...")
             baseline_score, baseline_metrics = self._run_baseline(df_val)
 
-            # 4. Optuna optimization
-            logger.info(f"Step 4/5: Running {self.N_TRIALS} Optuna trials on training data...")
+            # 6. Optuna optimization on regime-weighted data
+            logger.info(f"Step 6/7: Running {self.N_TRIALS} Optuna trials (regime-adaptive)...")
+            # Use a NEW study each night (24h validity, regime changes daily)
+            study_name = f"regime_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
             storage = f"sqlite:///{self.db_path}"
             study = optuna.create_study(
-                study_name=self.STUDY_NAME,
+                study_name=study_name,
                 storage=storage,
                 direction="maximize",
                 load_if_exists=True,
             )
 
             study.optimize(
-                lambda trial: self._objective(trial, df_train),
+                lambda trial: self._objective(trial, df_train_weighted),
                 n_trials=self.N_TRIALS,
                 show_progress_bar=False,
                 n_jobs=1,  # Sequential — thread safety with config overrides
@@ -491,8 +814,8 @@ class AutoOptimizer:
                          f"Lev={best_params.get('LEVERAGE')}, "
                          f"SkipHours={best_params.get('SKIP_HOURS', [])}")
 
-            # 5. Validate best config on out-of-sample data
-            logger.info("Step 5/5: Validating on out-of-sample data...")
+            # 7. Validate best config on out-of-sample data
+            logger.info("Step 7/7: Validating on out-of-sample data...")
             from bot.backtester import Backtester
 
             bt_val = Backtester(
@@ -545,6 +868,16 @@ class AutoOptimizer:
                 old_params["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
                 self._save_config_snapshot(old_params, "before_optimization")
 
+                # Add regime metadata to params for persistence
+                best_params["_regime"] = {
+                    "vol": current_regime["vol_label"],
+                    "trend": current_regime["trend_label"],
+                    "momentum": current_regime["momentum_label"],
+                    "exhaustion": current_regime["exhaustion_label"],
+                    "rsi": current_regime["rsi"],
+                    "optimized_at": datetime.now(timezone.utc).isoformat(),
+                    "valid_until": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+                }
                 self._apply_new_config(best_params)
                 self._save_config_snapshot(best_params, "after_optimization")
 
