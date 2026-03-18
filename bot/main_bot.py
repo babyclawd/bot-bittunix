@@ -81,6 +81,8 @@ class TradingBot:
 
         # Status report timer
         self.last_status_report: float = 0
+        # Track TP/SL fix attempts to avoid spam
+        self._tpsl_fixed_position_id: Optional[str] = None
 
         # Auto-optimizer
         self.optimizer = AutoOptimizer(bot_instance=self) if HAS_OPTUNA else None
@@ -383,6 +385,7 @@ class TradingBot:
             self.risk_manager.remove_trailing_stop(pos_id)
 
         self.current_position = None
+        self._tpsl_fixed_position_id = None  # Reset for next position
 
     # ── Optimization Commands ──────────────────────────────
 
@@ -497,8 +500,10 @@ class TradingBot:
                     tp_price = float(position.get("tpPrice", 0) or 0)
                     sl_price = float(position.get("slPrice", 0) or 0)
 
-                    # SAFETY: If position has no TP/SL, try to set them from ATR
-                    if (tp_price == 0 or sl_price == 0) and entry_price > 0:
+                    # SAFETY: If position has no TP/SL, try to set them ONCE from ATR
+                    pos_id_check = position.get("positionId", "")
+                    if (tp_price == 0 or sl_price == 0) and entry_price > 0 and self._tpsl_fixed_position_id != pos_id_check:
+                        self._tpsl_fixed_position_id = pos_id_check  # Mark as attempted
                         logger.warning(f"Position has NO TP/SL! Attempting to set from ATR...")
                         try:
                             df_for_atr = df_15m
