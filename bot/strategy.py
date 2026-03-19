@@ -507,6 +507,79 @@ class StrategyEngine:
 
     # ── Master Signal Generator ─────────────────────────────
 
+    def _analyze_trend_1h(self, df_1h: pd.DataFrame) -> Tuple[TrendState, float, list]:
+        """
+        Fallback trend detection using 1H when 4H is RANGING.
+        Less reliable than 4H but keeps the bot active during transitions.
+        Score is reduced (×0.6) to reflect lower confidence.
+        """
+        score = 0.0
+        reasons = []
+        last = df_1h.iloc[-1]
+
+        ema_f = last["ema_fast"]
+        ema_m = last["ema_mid"]
+        ema_s = last["ema_slow"]
+        adx = last.get("adx", 0)
+        rsi = last.get("rsi", 50)
+        macd_hist = last.get("macd_hist", 0) or 0
+
+        # Count bearish/bullish signals on 1H
+        bull_signals = 0
+        bear_signals = 0
+
+        # EMA alignment
+        if ema_f > ema_m > ema_s:
+            bull_signals += 2
+        elif ema_f < ema_m < ema_s:
+            bear_signals += 2
+        elif ema_f > ema_m:
+            bull_signals += 1
+        elif ema_f < ema_m:
+            bear_signals += 1
+
+        # MACD direction
+        if macd_hist > 0:
+            bull_signals += 1
+        elif macd_hist < 0:
+            bear_signals += 1
+
+        # RSI bias
+        if rsi > 55:
+            bull_signals += 1
+        elif rsi < 45:
+            bear_signals += 1
+
+        # Price vs EMA50
+        if last["close"] > ema_s:
+            bull_signals += 1
+        elif last["close"] < ema_s:
+            bear_signals += 1
+
+        # Need at least 3 signals in one direction
+        min_signals = 3
+        confidence_mult = 0.6  # Reduced confidence vs 4H
+
+        if bull_signals >= min_signals and bull_signals > bear_signals:
+            trend = TrendState.BULLISH
+            score = get_param("WEIGHT_EMA_ALIGNMENT", 1.5) * confidence_mult
+            reasons.append(f"1H FALLBACK: bullish ({bull_signals} signals, 4H was ranging)")
+            if adx and adx > ADX_TREND_THRESHOLD:
+                score += get_param("WEIGHT_ADX", 1.5) * confidence_mult
+                reasons.append(f"1H ADX {adx:.1f} confirms trend")
+        elif bear_signals >= min_signals and bear_signals > bull_signals:
+            trend = TrendState.BEARISH
+            score = get_param("WEIGHT_EMA_ALIGNMENT", 1.5) * confidence_mult
+            reasons.append(f"1H FALLBACK: bearish ({bear_signals} signals, 4H was ranging)")
+            if adx and adx > ADX_TREND_THRESHOLD:
+                score += get_param("WEIGHT_ADX", 1.5) * confidence_mult
+                reasons.append(f"1H ADX {adx:.1f} confirms trend")
+        else:
+            trend = TrendState.RANGING
+            reasons.append(f"1H also ranging (bull={bull_signals} bear={bear_signals})")
+
+        return trend, score, reasons
+
     def generate_signal(
         self,
         df_4h: pd.DataFrame,
@@ -523,10 +596,25 @@ class StrategyEngine:
         signal.score += trend_score
         signal.reasons.extend(trend_reasons)
 
+        # ── FALLBACK: If 4H is RANGING, try 1H as trend source ──
+        # This prevents the bot from going dead for hours during transitions
         if trend == TrendState.RANGING:
-            signal.direction = Signal.NEUTRAL
-            self.last_signal = signal
-            return signal
+            trend_1h, score_1h, reasons_1h = self._analyze_trend_1h(df_1h)
+            if trend_1h != TrendState.RANGING:
+                trend = trend_1h
+                signal.trend = trend
+                signal.score += score_1h
+                signal.reasons.extend(reasons_1h)
+                # Log only on change
+                prev_fallback = getattr(self, "_last_fallback_trend", None)
+                if prev_fallback != trend:
+                    logger.info(f"1H FALLBACK: RANGING -> {trend.value}")
+                    self._last_fallback_trend = trend
+            else:
+                signal.reasons.extend(reasons_1h)
+                signal.direction = Signal.NEUTRAL
+                self.last_signal = signal
+                return signal
 
         # ── Trend Override: Check if 1H contradicts 4H ──
         # This catches reversals HOURS faster than waiting for 4H EMAs to flip
