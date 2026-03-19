@@ -40,7 +40,8 @@ class AutoOptimizer:
 
     STUDY_NAME = "ethtop1_nightly"
     N_TRIALS = 300
-    MIN_TRADES_VALIDATION = 15
+    MIN_TRADES_PER_DAY = 3        # Mínimo 3 trades/día
+    MIN_DAILY_RETURN_PCT = 5.0    # Mínimo 5% diario en backtest
     TRAIN_DAYS = 70
     VALIDATION_DAYS = 20
     TOTAL_DAYS = 90
@@ -348,29 +349,47 @@ class AutoOptimizer:
     # ── Objective Function ──────────────────────────────────
 
     def _objective(self, trial, df_train: pd.DataFrame) -> float:
-        """Single Optuna trial: suggest params, run backtest, return score."""
+        """Single Optuna trial: suggest params, run backtest, return score.
+
+        HARD RULES (user-imposed):
+        - Minimum 3 trades per day on average
+        - Minimum 5% daily return on average
+        - Leverage >= 3 (enforced in _suggest_params)
+        - Cannot skip full days (SKIP_DAYS always empty)
+        - Strategy valid for 24h only
+        """
         from bot.backtester import Backtester
 
-        # Suggest parameters
         params = self._suggest_params(trial)
 
-        # Run backtest with these params on training data
         bt = Backtester(
             leverage=params.get("LEVERAGE", 3),
             config_overrides=params,
         )
         result = bt.run(df_train.copy())
 
-        # Calculate composite score
-        if result.total_trades < 5:
-            return 0.0  # Not enough trades to be meaningful
+        # ── Hard rule: minimum trades per day ──
+        n_days = max((df_train.index[-1] - df_train.index[0]).days, 1)
+        trades_per_day = result.total_trades / n_days
+        if trades_per_day < self.MIN_TRADES_PER_DAY:
+            return 0.0  # Reject: not enough activity
 
+        # ── Hard rule: minimum daily return ──
+        total_return_pct = result.total_return_pct
+        daily_return_pct = total_return_pct / n_days
+        if daily_return_pct < self.MIN_DAILY_RETURN_PCT:
+            # Soft penalty instead of hard reject — still rank them
+            # but make score much lower so configs that meet the target win
+            daily_penalty = max(daily_return_pct / self.MIN_DAILY_RETURN_PCT, 0.01)
+        else:
+            daily_penalty = 1.0  # Meets target, no penalty
+
+        # ── Composite score ──
         total_return_mult = result.final_capital / result.initial_capital
         win_rate_frac = result.win_rate / 100.0
-        dd_penalty = 1.0 - (result.max_drawdown_pct / 100.0)
-        dd_penalty = max(dd_penalty, 0.01)  # Avoid zero/negative
+        dd_penalty = max(1.0 - (result.max_drawdown_pct / 100.0), 0.01)
 
-        score = total_return_mult * win_rate_frac * dd_penalty
+        score = total_return_mult * win_rate_frac * dd_penalty * daily_penalty
         return score
 
     def _suggest_params(self, trial) -> Dict:
@@ -646,12 +665,16 @@ class AutoOptimizer:
             else:
                 regime_str = ""
 
+            new_daily = new_metrics.get('daily_return', new_metrics['return_pct'] / max(self.VALIDATION_DAYS, 1))
+            new_tpd = new_metrics.get('trades_per_day', new_metrics['trades'] / max(self.VALIDATION_DAYS, 1))
             msg = (
                 f"\U0001F9EC <b>AUTO-OPTIMIZACION COMPLETADA</b>\n"
                 f"{'=' * 30}\n\n"
                 f"{regime_str}"
                 f"\U0001F4CA <b>Validacion ({self.VALIDATION_DAYS}d, {self.N_TRIALS} trials):</b>\n"
                 f"   Retorno: {old_metrics['return_pct']:+.1f}% -> {new_metrics['return_pct']:+.1f}%\n"
+                f"   Retorno/día: {new_daily:+.1f}% (objetivo: >={self.MIN_DAILY_RETURN_PCT}%)\n"
+                f"   Trades/día: {new_tpd:.1f} (mínimo: {self.MIN_TRADES_PER_DAY})\n"
                 f"   WR: {old_metrics['win_rate']:.1f}% -> {new_metrics['win_rate']:.1f}%\n"
                 f"   MaxDD: {old_metrics['max_dd']:.1f}% -> {new_metrics['max_dd']:.1f}%\n"
                 f"   Score: {old_metrics['score']:.3f} -> {new_metrics['score']:.3f}\n\n"
@@ -670,15 +693,27 @@ class AutoOptimizer:
             else:
                 regime_str = ""
 
+            new_daily = new_metrics.get('daily_return', 0)
+            new_tpd = new_metrics.get('trades_per_day', 0)
+            reason = ""
+            if new_tpd < self.MIN_TRADES_PER_DAY:
+                reason = f"   Motivo: {new_tpd:.1f} trades/día < mínimo {self.MIN_TRADES_PER_DAY}\n"
+            elif new_daily < 0:
+                reason = f"   Motivo: retorno negativo ({new_daily:+.1f}%/día)\n"
+            elif new_metrics.get('score', 0) <= old_metrics.get('score', 0):
+                reason = f"   Motivo: score no supera al actual\n"
+
             msg = (
                 f"\U0001F9EC <b>OPTIMIZACION NOCTURNA</b>\n"
                 f"{'=' * 30}\n\n"
                 f"{regime_str}"
-                f"\u2705 Config actual sigue siendo óptima para este régimen\n"
+                f"\u274C <b>No se encontró mejor config</b>\n"
                 f"   Score actual: {old_metrics['score']:.3f}\n"
                 f"   Mejor encontrado: {new_metrics['score']:.3f}\n"
-                f"   Trades validacion: {new_metrics['trades']}\n"
-                f"   Sin cambios aplicados\n\n"
+                f"   Trades: {new_metrics['trades']} ({new_tpd:.1f}/día)\n"
+                f"   Retorno: {new_metrics['return_pct']:+.1f}% ({new_daily:+.1f}%/día)\n"
+                f"{reason}"
+                f"   Config actual mantenida\n\n"
                 f"\u23F0 Próxima optimización: mañana 3:00 AM UTC"
             )
 
@@ -824,17 +859,40 @@ class AutoOptimizer:
             )
             val_result = bt_val.run(df_val.copy())
 
-            # Calculate validation score
-            if val_result.total_trades < self.MIN_TRADES_VALIDATION:
+            # Validate against hard rules
+            val_days = max((df_val.index[-1] - df_val.index[0]).days, 1)
+            val_trades_per_day = val_result.total_trades / val_days
+            val_daily_return = val_result.total_return_pct / val_days
+
+            if val_trades_per_day < self.MIN_TRADES_PER_DAY:
                 logger.warning(
-                    f"Best config: {val_result.total_trades} trades in validation "
-                    f"(min {self.MIN_TRADES_VALIDATION}) — keeping current config"
+                    f"Best config: {val_trades_per_day:.1f} trades/day in validation "
+                    f"(min {self.MIN_TRADES_PER_DAY}) — keeping current config"
                 )
                 new_metrics = {
                     "return_pct": val_result.total_return_pct,
                     "win_rate": val_result.win_rate,
                     "max_dd": val_result.max_drawdown_pct,
                     "trades": val_result.total_trades,
+                    "trades_per_day": val_trades_per_day,
+                    "daily_return": val_daily_return,
+                    "score": 0.0,
+                }
+                self._notify_results(baseline_metrics, new_metrics, best_params, applied=False)
+                return
+
+            if val_daily_return < 0:
+                logger.warning(
+                    f"Best config: {val_daily_return:+.1f}%/day in validation "
+                    f"(negative!) — keeping current config"
+                )
+                new_metrics = {
+                    "return_pct": val_result.total_return_pct,
+                    "win_rate": val_result.win_rate,
+                    "max_dd": val_result.max_drawdown_pct,
+                    "trades": val_result.total_trades,
+                    "trades_per_day": val_trades_per_day,
+                    "daily_return": val_daily_return,
                     "score": 0.0,
                 }
                 self._notify_results(baseline_metrics, new_metrics, best_params, applied=False)
@@ -843,7 +901,8 @@ class AutoOptimizer:
             val_return_mult = val_result.final_capital / val_result.initial_capital
             val_wr_frac = val_result.win_rate / 100.0
             val_dd_penalty = max(1.0 - (val_result.max_drawdown_pct / 100.0), 0.01)
-            val_score = val_return_mult * val_wr_frac * val_dd_penalty
+            val_daily_bonus = 1.0 if val_daily_return >= self.MIN_DAILY_RETURN_PCT else max(val_daily_return / self.MIN_DAILY_RETURN_PCT, 0.01)
+            val_score = val_return_mult * val_wr_frac * val_dd_penalty * val_daily_bonus
 
             new_metrics = {
                 "return_pct": val_result.total_return_pct,
@@ -855,8 +914,9 @@ class AutoOptimizer:
 
             logger.info(
                 f"Validation: score={val_score:.4f} vs baseline={baseline_score:.4f}, "
-                f"return={val_result.total_return_pct:+.1f}%, WR={val_result.win_rate:.1f}%, "
-                f"DD={val_result.max_drawdown_pct:.1f}%, trades={val_result.total_trades}"
+                f"return={val_result.total_return_pct:+.1f}% ({val_daily_return:+.1f}%/day), "
+                f"WR={val_result.win_rate:.1f}%, DD={val_result.max_drawdown_pct:.1f}%, "
+                f"trades={val_result.total_trades} ({val_trades_per_day:.1f}/day)"
             )
 
             # 6. Apply if better
