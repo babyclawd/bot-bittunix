@@ -91,6 +91,10 @@ class TradingBot:
         self.last_optimization_date: Optional[str] = None
         self._optimization_thread: Optional[threading.Thread] = None
 
+        # AI Advisor (DeepSeek V3.2) — runs at 00:00 UTC, 3h before Optuna
+        self.last_ai_advisor_date: Optional[str] = None
+        self._ai_advisor_thread: Optional[threading.Thread] = None
+
         # Wire up Telegram commands
         self.telegram.on_stop = self._cmd_stop
         self.telegram.on_pause = self._cmd_pause
@@ -411,6 +415,88 @@ class TradingBot:
         )
         self._optimization_thread.start()
 
+    def _check_ai_advisor_time(self):
+        """Check if it's time for AI advisor (00:00-01:00 AM UTC window).
+
+        Runs DeepSeek V3.2 analysis 3h before Optuna so results are ready.
+        """
+        if not self.optimizer:
+            return
+
+        now_utc = datetime.now(timezone.utc)
+        today_str = now_utc.strftime("%Y-%m-%d")
+
+        # Already ran today?
+        if self.last_ai_advisor_date == today_str:
+            return
+
+        # Window: 00:00 - 01:00 UTC
+        if now_utc.hour != 0:
+            return
+
+        # Don't run if already running
+        if self._ai_advisor_thread and self._ai_advisor_thread.is_alive():
+            return
+
+        logger.info("Launching AI Strategy Advisor (DeepSeek V3.2)...")
+        self.last_ai_advisor_date = today_str
+        self._ai_advisor_thread = threading.Thread(
+            target=self._run_ai_advisor,
+            daemon=True,
+            name="ai-advisor-nightly",
+        )
+        self._ai_advisor_thread.start()
+
+    def _run_ai_advisor(self):
+        """Run AI advisor and store results for Optuna to use at 03:00."""
+        try:
+            from bot.ai_advisor import AIStrategyAdvisor
+            from bot.indicators import apply_all_indicators
+            from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
+
+            advisor = AIStrategyAdvisor()
+            if not advisor.is_available:
+                logger.warning("DeepSeek API key not configured — AI advisor skipped")
+                return
+
+            # Download fresh data for analysis
+            df = self.optimizer._download_candles()
+            if df is None or len(df) < 100:
+                logger.error("Not enough data for AI analysis")
+                return
+
+            # Compute regime
+            regime = self.optimizer._compute_regime_fingerprint(df)
+
+            # Get current params
+            current_cfg = get_all_optimizable()
+            current_cfg["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
+            current_cfg["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
+
+            # Run analysis
+            df_recent = apply_all_indicators(df.tail(100).copy(), include_smc=False)
+            analysis = advisor.analyze_market(
+                regime=regime,
+                recent_candles=df_recent,
+                current_params=current_cfg,
+            )
+
+            # Store for Optuna to use at 03:00
+            self.optimizer._ai_suggestions = analysis
+            self.optimizer._last_regime = regime
+
+            # Send to Telegram
+            if hasattr(self, "telegram"):
+                self.telegram.send(advisor.format_for_telegram(analysis))
+
+            logger.info(
+                f"AI Advisor complete: bias={analysis['bias']}, "
+                f"confidence={analysis['confidence']}%, source={analysis['source']}"
+            )
+
+        except Exception as e:
+            logger.error(f"AI Advisor failed: {e}", exc_info=True)
+
     def _check_optimization_time(self):
         """Check if it's time for nightly optimization (3:00-5:00 AM UTC window).
 
@@ -439,7 +525,7 @@ class TradingBot:
             logger.debug("Optimization deferred — position open (will retry until 5 AM UTC)")
             return
 
-        logger.info("Launching nightly optimization...")
+        logger.info("Launching nightly optimization (Optuna + AI merge)...")
         self.last_optimization_date = today_str
         self._optimization_thread = threading.Thread(
             target=self.optimizer.run_optimization,
@@ -481,7 +567,9 @@ class TradingBot:
             # Periodic status report
             self._maybe_send_status()
 
-            # Check if nightly optimization should run
+            # Check if AI advisor should run (00:00 UTC)
+            self._check_ai_advisor_time()
+            # Check if nightly optimization should run (03:00 UTC)
             self._check_optimization_time()
 
             # Check if bot is paused

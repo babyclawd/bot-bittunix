@@ -967,17 +967,38 @@ class AutoOptimizer:
                 f"trades={val_result.total_trades} ({val_trades_per_day:.1f}/day)"
             )
 
-            # 8. Apply if better
+            # 8. Merge with AI advisor and apply if better
             if val_score > baseline_score:
-                logger.info("Step 8/8: NEW CONFIG IS BETTER — applying!")
+                logger.info("Step 8/8: NEW CONFIG IS BETTER — merging with AI advisor...")
                 from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
                 old_params = get_all_optimizable()
                 old_params["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
                 old_params["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
                 self._save_config_snapshot(old_params, "before_optimization")
 
-                # Add regime metadata to params for persistence
-                best_params["_regime"] = {
+                # Merge Optuna params with AI suggestions
+                ai_analysis = getattr(self, "_ai_suggestions", None)
+                if ai_analysis and ai_analysis.get("source") == "deepseek":
+                    from bot.ai_advisor import DualStrategyMerger
+                    merger = DualStrategyMerger()
+                    final_params = merger.merge_strategies(ai_analysis, best_params, new_metrics)
+                    logger.info(
+                        f"AI+Optuna merged: SL={final_params.get('ATR_SL_MULTIPLIER')}, "
+                        f"TP={final_params.get('ATR_TP1_MULTIPLIER')}, "
+                        f"Lev={final_params.get('LEVERAGE')}"
+                    )
+
+                    # Send merge comparison to Telegram
+                    if self.bot and hasattr(self.bot, "telegram"):
+                        self.bot.telegram.send(
+                            merger.format_merge_telegram(ai_analysis, best_params, final_params)
+                        )
+                else:
+                    final_params = best_params
+                    logger.info("No AI analysis available — using pure Optuna params")
+
+                # Add regime metadata
+                final_params["_regime"] = {
                     "vol": current_regime["vol_label"],
                     "trend": current_regime["trend_label"],
                     "momentum": current_regime["momentum_label"],
@@ -986,10 +1007,10 @@ class AutoOptimizer:
                     "optimized_at": datetime.now(timezone.utc).isoformat(),
                     "valid_until": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
                 }
-                self._apply_new_config(best_params)
-                self._save_config_snapshot(best_params, "after_optimization")
+                self._apply_new_config(final_params)
+                self._save_config_snapshot(final_params, "after_optimization")
 
-                self._notify_results(baseline_metrics, new_metrics, best_params, applied=True)
+                self._notify_results(baseline_metrics, new_metrics, final_params, applied=True)
             else:
                 logger.info("Current config is still optimal — no changes")
                 self._notify_results(baseline_metrics, new_metrics, best_params, applied=False)
