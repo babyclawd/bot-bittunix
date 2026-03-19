@@ -196,8 +196,10 @@ class StrategyEngine:
         """
         Check if 1H timeframe contradicts 4H trend → detect reversals faster.
 
-        The 4H EMA alignment lags by hours/days. A sharp reversal shows on 1H
-        much sooner. If 1H strongly disagrees, we override the 4H trend.
+        Uses HYSTERESIS to prevent ping-pong between BULLISH/BEARISH:
+        - First override: needs >= 4 signals (hard to change)
+        - Maintain override: needs >= 3 signals (easy to stay)
+        This prevents the BULLISH→BEARISH→BULLISH flip every bar.
 
         Returns: (possibly_overridden_trend, reasons)
         """
@@ -212,61 +214,68 @@ class StrategyEngine:
         rsi_1h = last_1h.get("rsi", 50)
         price = last_1h["close"]
 
-        # Check DI+ vs DI- on 4H (directional indicator — faster than EMA alignment)
         di_plus = last_4h.get("plus_di", 50)
         di_minus = last_4h.get("minus_di", 50)
 
-        override_score = 0  # Need >= 3 confirmations to override
+        # Hysteresis: harder to flip (4), easier to maintain (3)
+        already_overridden = getattr(self, "_trend_overridden", False)
+        threshold = 3 if already_overridden else 4
 
         if trend_4h == TrendState.BULLISH:
-            # Check if 1H shows bearish reversal
-            if ema_f_1h < ema_m_1h:  # 1H fast EMA crossed below mid
+            override_score = 0
+            if ema_f_1h < ema_m_1h:
                 override_score += 1
-                reasons.append("1H EMA8 < EMA21 (bearish cross)")
-            if ema_f_1h < ema_s_1h:  # Price structure fully broken on 1H
+                reasons.append("1H EMA8<21")
+            if ema_f_1h < ema_s_1h:
                 override_score += 1
-                reasons.append("1H EMA8 < EMA50 (bearish structure)")
-            if macd_hist_1h < 0:     # 1H momentum turned negative
+                reasons.append("1H EMA8<50")
+            if macd_hist_1h < 0:
                 override_score += 1
-                reasons.append(f"1H MACD histogram negative ({macd_hist_1h:.2f})")
-            if rsi_1h < 40:          # RSI below midpoint
+                reasons.append(f"1H MACD neg")
+            if rsi_1h < 40:
                 override_score += 1
-                reasons.append(f"1H RSI bearish ({rsi_1h:.1f})")
-            if price < ema_s_1h:     # Price below 1H EMA50
+                reasons.append(f"1H RSI {rsi_1h:.0f}")
+            if price < ema_s_1h:
                 override_score += 1
-                reasons.append("1H price below EMA50")
+                reasons.append("price<EMA50")
             if di_plus and di_minus and di_minus > di_plus:
                 override_score += 1
-                reasons.append(f"4H DI- ({di_minus:.1f}) > DI+ ({di_plus:.1f})")
+                reasons.append("DI->DI+")
 
-            if override_score >= 3:
-                reasons.insert(0, f"TREND OVERRIDE: 4H=BULLISH but 1H shows reversal ({override_score}/6 bearish signals)")
+            if override_score >= threshold:
+                reasons.insert(0, f"OVERRIDE BULL→BEAR ({override_score}/6, thr={threshold})")
+                self._trend_overridden = True
                 return TrendState.BEARISH, reasons
+            else:
+                self._trend_overridden = False
 
         elif trend_4h == TrendState.BEARISH:
-            # Check if 1H shows bullish reversal
+            override_score = 0
             if ema_f_1h > ema_m_1h:
                 override_score += 1
-                reasons.append("1H EMA8 > EMA21 (bullish cross)")
+                reasons.append("1H EMA8>21")
             if ema_f_1h > ema_s_1h:
                 override_score += 1
-                reasons.append("1H EMA8 > EMA50 (bullish structure)")
+                reasons.append("1H EMA8>50")
             if macd_hist_1h > 0:
                 override_score += 1
-                reasons.append(f"1H MACD histogram positive ({macd_hist_1h:.2f})")
+                reasons.append(f"1H MACD pos")
             if rsi_1h > 60:
                 override_score += 1
-                reasons.append(f"1H RSI bullish ({rsi_1h:.1f})")
+                reasons.append(f"1H RSI {rsi_1h:.0f}")
             if price > ema_s_1h:
                 override_score += 1
-                reasons.append("1H price above EMA50")
+                reasons.append("price>EMA50")
             if di_plus and di_minus and di_plus > di_minus:
                 override_score += 1
-                reasons.append(f"4H DI+ ({di_plus:.1f}) > DI- ({di_minus:.1f})")
+                reasons.append("DI+>DI-")
 
-            if override_score >= 3:
-                reasons.insert(0, f"TREND OVERRIDE: 4H=BEARISH but 1H shows reversal ({override_score}/6 bullish signals)")
+            if override_score >= threshold:
+                reasons.insert(0, f"OVERRIDE BEAR→BULL ({override_score}/6, thr={threshold})")
+                self._trend_overridden = True
                 return TrendState.BULLISH, reasons
+            else:
+                self._trend_overridden = False
 
         return trend_4h, []  # No override — keep 4H trend
 
@@ -523,10 +532,16 @@ class StrategyEngine:
         # This catches reversals HOURS faster than waiting for 4H EMAs to flip
         overridden_trend, override_reasons = self._check_trend_override(df_1h, df_4h, trend)
         if overridden_trend != trend:
-            logger.info(f"TREND OVERRIDE: {trend.value} → {overridden_trend.value}")
+            # Only log when trend actually CHANGES from last cycle (not every bar)
+            prev_override = getattr(self, "_last_overridden_trend", None)
+            if prev_override != overridden_trend:
+                logger.info(f"TREND OVERRIDE: {trend.value} → {overridden_trend.value}")
+            self._last_overridden_trend = overridden_trend
             signal.reasons.extend(override_reasons)
             trend = overridden_trend
             signal.trend = trend
+        else:
+            self._last_overridden_trend = None
 
         # Layer 2: Confirmation (1H)
         confirm_score, confirm_reasons = self._analyze_confirmation(df_1h, trend)
