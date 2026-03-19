@@ -393,19 +393,31 @@ class AutoOptimizer:
         return score
 
     def _suggest_params(self, trial) -> Dict:
-        """Let Optuna suggest all optimizable parameters."""
+        """Let Optuna suggest parameters, narrowed by AI advisor suggestions."""
         params = {}
 
-        # SL/TP — SL max 2.5 ATR (hard cap), TP flexible
-        params["ATR_SL_MULTIPLIER"] = trial.suggest_float("ATR_SL_MULTIPLIER", 1.0, 2.5, step=0.1)
-        params["ATR_TP1_MULTIPLIER"] = trial.suggest_float("ATR_TP1_MULTIPLIER", 0.5, 4.0, step=0.1)
+        # Get AI-suggested ranges (set by run_optimization before study starts)
+        ai = getattr(self, "_ai_suggestions", None)
 
-        # Leverage — minimum 3x (hard floor)
-        params["LEVERAGE"] = trial.suggest_int("LEVERAGE", 3, 10)
+        # SL/TP — ranges narrowed by AI if available
+        sl_min, sl_max = (ai["sl_range"] if ai else (1.0, 2.5))
+        tp_min, tp_max = (ai["tp_range"] if ai else (0.5, 4.0))
+        lev_min, lev_max = (ai["leverage_range"] if ai else (3, 10))
+
+        # Hard caps always enforced
+        sl_min, sl_max = max(sl_min, 1.0), min(sl_max, 2.5)
+        tp_min, tp_max = max(tp_min, 0.5), min(tp_max, 4.0)
+        lev_min, lev_max = max(lev_min, 3), min(lev_max, 10)
+
+        params["ATR_SL_MULTIPLIER"] = trial.suggest_float("ATR_SL_MULTIPLIER", sl_min, sl_max, step=0.1)
+        params["ATR_TP1_MULTIPLIER"] = trial.suggest_float("ATR_TP1_MULTIPLIER", tp_min, tp_max, step=0.1)
+        params["LEVERAGE"] = trial.suggest_int("LEVERAGE", lev_min, lev_max)
         params["MIN_RR_RATIO"] = trial.suggest_float("MIN_RR_RATIO", 0.1, 1.0, step=0.05)
 
-        # Signal threshold
-        params["MIN_SIGNAL_SCORE"] = trial.suggest_float("MIN_SIGNAL_SCORE", 4.0, 10.0, step=0.5)
+        # Signal threshold — AI can suggest minimum
+        score_min = ai["min_signal_score"] - 1.5 if ai else 4.0
+        score_min = max(score_min, 4.0)
+        params["MIN_SIGNAL_SCORE"] = trial.suggest_float("MIN_SIGNAL_SCORE", score_min, 10.0, step=0.5)
 
         # Layer 1 weights (4H trend)
         params["WEIGHT_EMA_ALIGNMENT"] = trial.suggest_float("WEIGHT_EMA_ALIGNMENT", 0.0, 2.0, step=0.25)
@@ -770,14 +782,14 @@ class AutoOptimizer:
 
         try:
             # 1. Download fresh data
-            logger.info("Step 1/7: Downloading candle data...")
+            logger.info("Step 1/8: Downloading candle data...")
             df = self._download_candles()
             if df is None or len(df) < 1000:
                 logger.error(f"Insufficient data for optimization ({0 if df is None else len(df)} bars)")
                 return
 
             # 2. Detect current market regime
-            logger.info("Step 2/7: Detecting current market regime...")
+            logger.info("Step 2/8: Detecting current market regime...")
             current_regime = self._compute_regime_fingerprint(df)
             self._last_regime = current_regime  # Save for Telegram notification
             logger.info(
@@ -791,8 +803,44 @@ class AutoOptimizer:
                 f"ExhaustionDir={current_regime['exhaustion_dir']:.2f} ({current_regime['exhaustion_label']})"
             )
 
+            # 2b. AI Strategy Advisor — ask LLM for market analysis
+            logger.info("Step 2b/8: Consulting AI Strategy Advisor...")
+            try:
+                from bot.ai_advisor import AIStrategyAdvisor
+                from bot.indicators import apply_all_indicators
+                from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
+
+                ai_advisor = AIStrategyAdvisor()
+                df_recent = apply_all_indicators(df.tail(100).copy(), include_smc=False)
+                current_cfg = get_all_optimizable()
+                current_cfg["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
+                current_cfg["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
+
+                ai_suggestions = ai_advisor.analyze_market(
+                    regime=current_regime,
+                    recent_candles=df_recent,
+                    current_params=current_cfg,
+                )
+                self._ai_suggestions = ai_suggestions  # Used by _suggest_params
+
+                # Send AI analysis to Telegram
+                if self.bot and hasattr(self.bot, "telegram"):
+                    self.bot.telegram.send(ai_advisor.format_for_telegram(ai_suggestions))
+
+                logger.info(
+                    f"  AI bias: {ai_suggestions['bias']}, "
+                    f"aggressiveness: {ai_suggestions['aggressiveness']}, "
+                    f"confidence: {ai_suggestions['confidence']}%"
+                )
+                logger.info(f"  AI ranges: SL={ai_suggestions['sl_range']}, "
+                            f"TP={ai_suggestions['tp_range']}, "
+                            f"Lev={ai_suggestions['leverage_range']}")
+            except Exception as e:
+                logger.warning(f"  AI Advisor unavailable: {e} — using full ranges")
+                self._ai_suggestions = None
+
             # 3. Compute daily fingerprints for all history
-            logger.info("Step 3/7: Computing historical regime fingerprints...")
+            logger.info("Step 3/8: Computing historical regime fingerprints...")
             daily_fps = self._compute_daily_fingerprints(df)
             if not daily_fps.empty:
                 day_weights = self._compute_similarity_weights(current_regime, daily_fps)
@@ -806,7 +854,7 @@ class AutoOptimizer:
                 logger.warning("  Could not compute historical fingerprints — using unweighted data")
 
             # 4. Split data
-            logger.info("Step 4/7: Splitting train/validation data...")
+            logger.info("Step 4/8: Splitting train/validation data...")
             df_train, df_val = self._split_data(df)
             if len(df_train) < 500 or len(df_val) < 100:
                 logger.error(f"Not enough data after split (train={len(df_train)}, val={len(df_val)})")
@@ -820,11 +868,11 @@ class AutoOptimizer:
             )
 
             # 5. Baseline score
-            logger.info("Step 5/7: Running baseline backtest...")
+            logger.info("Step 5/8: Running baseline backtest...")
             baseline_score, baseline_metrics = self._run_baseline(df_val)
 
             # 6. Optuna optimization on regime-weighted data
-            logger.info(f"Step 6/7: Running {self.N_TRIALS} Optuna trials (regime-adaptive)...")
+            logger.info(f"Step 6/8: Running {self.N_TRIALS} Optuna trials (AI-guided + regime-adaptive)...")
             # Use a NEW study each night (24h validity, regime changes daily)
             study_name = f"regime_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
             storage = f"sqlite:///{self.db_path}"
@@ -850,7 +898,7 @@ class AutoOptimizer:
                          f"SkipHours={best_params.get('SKIP_HOURS', [])}")
 
             # 7. Validate best config on out-of-sample data
-            logger.info("Step 7/7: Validating on out-of-sample data...")
+            logger.info("Step 7/8: Validating on out-of-sample data...")
             from bot.backtester import Backtester
 
             bt_val = Backtester(
@@ -919,9 +967,9 @@ class AutoOptimizer:
                 f"trades={val_result.total_trades} ({val_trades_per_day:.1f}/day)"
             )
 
-            # 6. Apply if better
+            # 8. Apply if better
             if val_score > baseline_score:
-                logger.info("NEW CONFIG IS BETTER — applying!")
+                logger.info("Step 8/8: NEW CONFIG IS BETTER — applying!")
                 from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
                 old_params = get_all_optimizable()
                 old_params["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
