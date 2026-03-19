@@ -188,6 +188,88 @@ class StrategyEngine:
 
         return trend, score, reasons
 
+    # ── Trend Override: Detect reversals using 1H ──────────
+
+    def _check_trend_override(
+        self, df_1h: pd.DataFrame, df_4h: pd.DataFrame, trend_4h: TrendState
+    ) -> Tuple[TrendState, list]:
+        """
+        Check if 1H timeframe contradicts 4H trend → detect reversals faster.
+
+        The 4H EMA alignment lags by hours/days. A sharp reversal shows on 1H
+        much sooner. If 1H strongly disagrees, we override the 4H trend.
+
+        Returns: (possibly_overridden_trend, reasons)
+        """
+        reasons = []
+        last_1h = df_1h.iloc[-1]
+        last_4h = df_4h.iloc[-1]
+
+        ema_f_1h = last_1h["ema_fast"]
+        ema_m_1h = last_1h["ema_mid"]
+        ema_s_1h = last_1h["ema_slow"]
+        macd_hist_1h = last_1h.get("macd_hist", 0) or 0
+        rsi_1h = last_1h.get("rsi", 50)
+        price = last_1h["close"]
+
+        # Check DI+ vs DI- on 4H (directional indicator — faster than EMA alignment)
+        di_plus = last_4h.get("plus_di", 50)
+        di_minus = last_4h.get("minus_di", 50)
+
+        override_score = 0  # Need >= 3 confirmations to override
+
+        if trend_4h == TrendState.BULLISH:
+            # Check if 1H shows bearish reversal
+            if ema_f_1h < ema_m_1h:  # 1H fast EMA crossed below mid
+                override_score += 1
+                reasons.append("1H EMA8 < EMA21 (bearish cross)")
+            if ema_f_1h < ema_s_1h:  # Price structure fully broken on 1H
+                override_score += 1
+                reasons.append("1H EMA8 < EMA50 (bearish structure)")
+            if macd_hist_1h < 0:     # 1H momentum turned negative
+                override_score += 1
+                reasons.append(f"1H MACD histogram negative ({macd_hist_1h:.2f})")
+            if rsi_1h < 40:          # RSI below midpoint
+                override_score += 1
+                reasons.append(f"1H RSI bearish ({rsi_1h:.1f})")
+            if price < ema_s_1h:     # Price below 1H EMA50
+                override_score += 1
+                reasons.append("1H price below EMA50")
+            if di_plus and di_minus and di_minus > di_plus:
+                override_score += 1
+                reasons.append(f"4H DI- ({di_minus:.1f}) > DI+ ({di_plus:.1f})")
+
+            if override_score >= 3:
+                reasons.insert(0, f"TREND OVERRIDE: 4H=BULLISH but 1H shows reversal ({override_score}/6 bearish signals)")
+                return TrendState.BEARISH, reasons
+
+        elif trend_4h == TrendState.BEARISH:
+            # Check if 1H shows bullish reversal
+            if ema_f_1h > ema_m_1h:
+                override_score += 1
+                reasons.append("1H EMA8 > EMA21 (bullish cross)")
+            if ema_f_1h > ema_s_1h:
+                override_score += 1
+                reasons.append("1H EMA8 > EMA50 (bullish structure)")
+            if macd_hist_1h > 0:
+                override_score += 1
+                reasons.append(f"1H MACD histogram positive ({macd_hist_1h:.2f})")
+            if rsi_1h > 60:
+                override_score += 1
+                reasons.append(f"1H RSI bullish ({rsi_1h:.1f})")
+            if price > ema_s_1h:
+                override_score += 1
+                reasons.append("1H price above EMA50")
+            if di_plus and di_minus and di_plus > di_minus:
+                override_score += 1
+                reasons.append(f"4H DI+ ({di_plus:.1f}) > DI- ({di_minus:.1f})")
+
+            if override_score >= 3:
+                reasons.insert(0, f"TREND OVERRIDE: 4H=BEARISH but 1H shows reversal ({override_score}/6 bullish signals)")
+                return TrendState.BULLISH, reasons
+
+        return trend_4h, []  # No override — keep 4H trend
+
     # ── Layer 2: Confirmation (1H) ──────────────────────────
 
     def _analyze_confirmation(
@@ -436,6 +518,15 @@ class StrategyEngine:
             signal.direction = Signal.NEUTRAL
             self.last_signal = signal
             return signal
+
+        # ── Trend Override: Check if 1H contradicts 4H ──
+        # This catches reversals HOURS faster than waiting for 4H EMAs to flip
+        overridden_trend, override_reasons = self._check_trend_override(df_1h, df_4h, trend)
+        if overridden_trend != trend:
+            logger.info(f"TREND OVERRIDE: {trend.value} → {overridden_trend.value}")
+            signal.reasons.extend(override_reasons)
+            trend = overridden_trend
+            signal.trend = trend
 
         # Layer 2: Confirmation (1H)
         confirm_score, confirm_reasons = self._analyze_confirmation(df_1h, trend)

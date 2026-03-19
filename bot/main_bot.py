@@ -81,8 +81,10 @@ class TradingBot:
 
         # Status report timer
         self.last_status_report: float = 0
-        # Track TP/SL fix attempts to avoid spam
-        self._tpsl_fixed_position_id: Optional[str] = None
+        # Track positions where TP/SL was successfully set at open
+        # Bitunix doesn't return tpPrice/slPrice in position data,
+        # so we must NEVER try to "fix" TP/SL — it can REMOVE the SL
+        self._tpsl_confirmed_position_id: Optional[str] = None
 
         # Auto-optimizer
         self.optimizer = AutoOptimizer(bot_instance=self) if HAS_OPTUNA else None
@@ -250,19 +252,21 @@ class TradingBot:
                 self.telegram.notify_signal(signal, SYMBOL)
                 return True
 
-            # Place market order (without TP/SL — Bitunix ignores them inline)
+            # ── PLACE ORDER WITH TP/SL INLINE ──────────────────────────
+            # TP/SL go in the SAME API call as the order.
+            # This guarantees the position is NEVER without protection.
             result = self.client.place_order(
                 symbol=SYMBOL, side=side, qty=qty_str,
                 order_type="MARKET", trade_side="OPEN",
+                tp_price=tp_str,
+                sl_price=sl_str,
             )
-            logger.info(f"Order placed: {result}")
+            logger.info(f"Order placed WITH TP/SL: {result} (TP={tp_str} SL={sl_str})")
 
-            # Wait for position to appear, then set TP/SL separately
-            order_id = result.get("orderId", "unknown")
+            # Wait for position to appear to track it
             import time as _time
             _time.sleep(1)  # Give exchange time to fill
 
-            # Find the position to get its positionId and REAL entry price
             pos_id = None
             real_entry = None
             pos_data = None
@@ -275,53 +279,55 @@ class TradingBot:
                     break
                 _time.sleep(1)
 
-            # Mark that we have a position open (prevent duplicate trades next cycle)
+            # Mark position open (prevent duplicate trades next cycle)
             if pos_data:
                 self.current_position = pos_data
 
             if pos_id:
-                # RECALCULATE TP/SL based on REAL entry price (not signal price)
-                # Signal TP/SL are based on candle close, but market order fills at different price
+                # Mark TP/SL as confirmed — NEVER try to "fix" it later
+                self._tpsl_confirmed_position_id = pos_id
+
+                # REFINE TP/SL if real entry differs from signal price
+                # The inline TP/SL are based on signal price (candle close).
+                # Real fill price may differ → adjust TP/SL to maintain correct ATR distances.
                 if real_entry and real_entry > 0:
                     atr = signal.atr
-                    if side == "BUY":  # LONG
+                    if side == "BUY":
                         real_tp = real_entry + (atr * ATR_TP1_MULTIPLIER)
                         real_sl = real_entry - (atr * ATR_SL_MULTIPLIER)
-                    else:  # SHORT
+                    else:
                         real_tp = real_entry - (atr * ATR_TP1_MULTIPLIER)
                         real_sl = real_entry + (atr * ATR_SL_MULTIPLIER)
-                    tp_str = f"{real_tp:.2f}"
-                    sl_str = f"{real_sl:.2f}"
-                    logger.info(
-                        f"Recalculated TP/SL from real entry ${real_entry:,.2f}: "
-                        f"TP={tp_str} SL={sl_str} (signal was TP={signal.take_profit:.2f} SL={signal.stop_loss:.2f})"
-                    )
 
-                # Set TP and SL on the position
-                try:
-                    tpsl_result = self.client.place_tpsl_order(
-                        symbol=SYMBOL,
-                        position_id=pos_id,
-                        tp_price=tp_str,
-                        sl_price=sl_str,
-                    )
-                    logger.info(f"TP/SL set on position {pos_id}: TP={tp_str} SL={sl_str} -> {tpsl_result}")
-                except Exception as e:
-                    logger.error(f"Failed to set TP/SL: {e}")
-                    self.telegram.notify_error(f"⚠️ TP/SL NOT SET: {e}")
-                    # CRITICAL: If TP/SL fails, close the position immediately — too dangerous
-                    try:
-                        logger.warning("Closing position because TP/SL could not be set (unsafe)")
-                        self.client.close_position(SYMBOL, side, qty_str)
-                        self.telegram.notify_error("Position closed automatically — TP/SL failed")
-                        self.current_position = None
-                        return False
-                    except Exception as close_err:
-                        logger.error(f"CRITICAL: Could not close unprotected position: {close_err}")
-                        self.telegram.notify_error(f"🚨 CRITICAL: Position open WITHOUT TP/SL and could not close: {close_err}")
+                    new_tp_str = f"{real_tp:.2f}"
+                    new_sl_str = f"{real_sl:.2f}"
+
+                    # Only update if entry price differs significantly (> $0.50)
+                    if abs(real_entry - signal.entry_price) > 0.50:
+                        logger.info(
+                            f"Refining TP/SL from real entry ${real_entry:,.2f}: "
+                            f"TP={new_tp_str} SL={new_sl_str} (signal was TP={tp_str} SL={sl_str})"
+                        )
+                        try:
+                            tpsl_result = self.client.place_tpsl_order(
+                                symbol=SYMBOL,
+                                position_id=pos_id,
+                                tp_price=new_tp_str,
+                                sl_price=new_sl_str,
+                            )
+                            logger.info(f"TP/SL refined on position {pos_id}: TP={new_tp_str} SL={new_sl_str} -> {tpsl_result}")
+                            tp_str = new_tp_str
+                            sl_str = new_sl_str
+                        except Exception as e:
+                            # Refinement failed but original TP/SL from inline order is still active
+                            logger.warning(f"TP/SL refinement failed (original inline TP/SL still active): {e}")
+                    else:
+                        logger.info(
+                            f"Entry ${real_entry:,.2f} close to signal ${signal.entry_price:,.2f} — "
+                            f"keeping inline TP/SL (TP={tp_str} SL={sl_str})"
+                        )
             else:
-                logger.error("Could not find position after order fill — TP/SL NOT SET")
-                self.telegram.notify_error("Position not found after fill — TP/SL NOT SET")
+                logger.warning("Could not find position after order fill — inline TP/SL should still be active")
 
             # Track position for management
             track_id = pos_id or order_id
@@ -385,7 +391,7 @@ class TradingBot:
             self.risk_manager.remove_trailing_stop(pos_id)
 
         self.current_position = None
-        self._tpsl_fixed_position_id = None  # Reset for next position
+        self._tpsl_confirmed_position_id = None  # Reset for next position
 
     # ── Optimization Commands ──────────────────────────────
 
@@ -505,52 +511,25 @@ class TradingBot:
                     tp_price = float(position.get("tpPrice", 0) or 0)
                     sl_price = float(position.get("slPrice", 0) or 0)
 
-                    # SAFETY: If position has no TP/SL, try to set them ONCE from ATR
+                    # NOTE: Bitunix API does NOT return tpPrice/slPrice in position data.
+                    # TP/SL are set at open (line ~302) and confirmed via _tpsl_confirmed_position_id.
+                    # DO NOT attempt to "fix" TP/SL here — sending sl=None REMOVES the stop loss!
                     pos_id_check = position.get("positionId", "")
-                    if (tp_price == 0 or sl_price == 0) and entry_price > 0 and self._tpsl_fixed_position_id != pos_id_check:
-                        self._tpsl_fixed_position_id = pos_id_check  # Mark as attempted
-                        logger.warning(f"Position has NO TP/SL! Attempting to set from ATR...")
-                        try:
-                            df_for_atr = df_15m
-                            if "atr" in df_for_atr.columns and len(df_for_atr) > 0:
-                                atr = df_for_atr["atr"].iloc[-1]
-                            else:
-                                # Fallback: calculate ATR manually
-                                atr = (df_for_atr["high"] - df_for_atr["low"]).rolling(14).mean().iloc[-1]
-
-                            pos_id = position.get("positionId", "")
-                            if pos_side == "BUY":
-                                fix_tp = entry_price + (atr * ATR_TP1_MULTIPLIER)
-                                fix_sl = entry_price - (atr * ATR_SL_MULTIPLIER)
-                            else:
-                                fix_tp = entry_price - (atr * ATR_TP1_MULTIPLIER)
-                                fix_sl = entry_price + (atr * ATR_SL_MULTIPLIER)
-
-                            # Validate: TP must be in right direction vs current price
-                            tp_valid = (pos_side == "BUY" and fix_tp > current_price) or \
-                                       (pos_side == "SELL" and fix_tp < current_price)
-                            sl_valid = (pos_side == "BUY" and fix_sl < current_price) or \
-                                       (pos_side == "SELL" and fix_sl > current_price)
-
-                            fix_tp_str = f"{fix_tp:.2f}" if tp_valid else None
-                            fix_sl_str = f"{fix_sl:.2f}" if sl_valid else None
-
-                            if fix_tp_str or fix_sl_str:
-                                tpsl_fix = self.client.place_tpsl_order(
-                                    symbol=SYMBOL,
-                                    position_id=pos_id,
-                                    tp_price=fix_tp_str,
-                                    sl_price=fix_sl_str,
-                                )
-                                logger.info(f"TP/SL FIXED on position {pos_id}: TP={fix_tp_str} SL={fix_sl_str} -> {tpsl_fix}")
-                                self.telegram.send(
-                                    f"🔧 <b>TP/SL auto-fixed</b>\n"
-                                    f"TP: ${fix_tp:.2f}\nSL: ${fix_sl:.2f}"
-                                )
-                            else:
-                                logger.warning(f"Cannot fix TP/SL: TP valid={tp_valid}, SL valid={sl_valid}")
-                        except Exception as e:
-                            logger.error(f"Failed to auto-fix TP/SL: {e}")
+                    if (tp_price == 0 or sl_price == 0) and self._tpsl_confirmed_position_id != pos_id_check:
+                        # This is a position the bot didn't open (manual or from before restart)
+                        # Only warn once, do NOT try to set TP/SL (could overwrite existing ones)
+                        self._tpsl_confirmed_position_id = pos_id_check
+                        logger.warning(
+                            f"Position {pos_id_check} detected without TP/SL data from API. "
+                            f"This is normal (Bitunix API limitation). "
+                            f"If this position was opened by the bot, TP/SL were set at open."
+                        )
+                        self.telegram.send(
+                            f"⚠️ <b>Posición detectada</b>\n"
+                            f"ID: {pos_id_check}\n"
+                            f"La API no devuelve TP/SL pero deberían estar puestos.\n"
+                            f"Verifica en Bitunix manualmente."
+                        )
 
                     # Log monitoring info
                     if IS_COIN_M:

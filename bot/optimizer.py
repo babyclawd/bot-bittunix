@@ -128,8 +128,8 @@ class AutoOptimizer:
         vol_percentile = (atr_pct_hist < atr_pct_now).mean() if len(atr_pct_hist) > 0 else 0.5
 
         # 2. Trend: EMA slope direction + strength
-        if "ema_21" in recent.columns and len(recent) >= 10:
-            ema_slope = (recent["ema_21"].iloc[-1] - recent["ema_21"].iloc[-10]) / recent["ema_21"].iloc[-10]
+        if "ema_mid" in recent.columns and len(recent) >= 10:
+            ema_slope = (recent["ema_mid"].iloc[-1] - recent["ema_mid"].iloc[-10]) / recent["ema_mid"].iloc[-10]
         else:
             ema_slope = 0.0
         # Normalize to ~0-1 scale (typical range: -0.03 to +0.03)
@@ -251,8 +251,8 @@ class AutoOptimizer:
             atr_pct_hist = df_ind["atr_pct"].dropna()
             vol_p = float((atr_pct_hist < atr_pct).mean()) if len(atr_pct_hist) > 0 else 0.5
 
-            if "ema_21" in day_data.columns and len(day_data) >= 10:
-                ema_s = (day_data["ema_21"].iloc[-1] - day_data["ema_21"].iloc[0]) / max(day_data["ema_21"].iloc[0], 1)
+            if "ema_mid" in day_data.columns and len(day_data) >= 10:
+                ema_s = (day_data["ema_mid"].iloc[-1] - day_data["ema_mid"].iloc[0]) / max(day_data["ema_mid"].iloc[0], 1)
             else:
                 ema_s = 0.0
             trend_s = float(np.clip((ema_s + 0.03) / 0.06, 0, 1))
