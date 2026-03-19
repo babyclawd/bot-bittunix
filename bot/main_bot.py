@@ -101,6 +101,9 @@ class TradingBot:
         self.telegram.on_start = self._cmd_start
         self.telegram.on_status = self._cmd_status
         self.telegram.on_optimize = self._cmd_optimize
+        self.telegram.on_regime = self._cmd_regime
+        self.telegram.on_ai = self._cmd_ai
+        self.telegram.on_config = self._cmd_config
 
     # ── Telegram Command Handlers ─────────────────────────
 
@@ -414,6 +417,81 @@ class TradingBot:
             name="optimizer-manual",
         )
         self._optimization_thread.start()
+
+    def _cmd_regime(self):
+        """Handle /regime — show current market regime."""
+        try:
+            if not self.optimizer:
+                self.telegram.send("Optimizer no disponible")
+                return
+            df = self.optimizer._download_candles()
+            if df is None or len(df) < 100:
+                self.telegram.send("No hay datos suficientes")
+                return
+            regime = self.optimizer._compute_regime_fingerprint(df)
+            exh = regime.get('exhaustion_label', 'NEUTRAL')
+            exh_emoji = {
+                "SOBRECOMPRA": "\U0001F534", "SOBREVENTA": "\U0001F535",
+                "ESTIRADO_BULL": "\U0001F7E0", "ESTIRADO_BEAR": "\U0001F7E3",
+                "NEUTRAL": "\u2705",
+            }.get(exh, "\u2705")
+            self.telegram.send(
+                f"\U0001F30D <b>REGIMEN DE MERCADO ACTUAL</b>\n"
+                f"{'=' * 28}\n\n"
+                f"Volatilidad: {regime['vol_label']}\n"
+                f"Tendencia: {regime['trend_label']} (score: {regime['trend_score']:.2f})\n"
+                f"Momentum: {regime['momentum_label']}\n"
+                f"{exh_emoji} Estado: {exh}\n\n"
+                f"RSI: {regime['rsi']:.1f}\n"
+                f"ADX: {regime['adx']:.1f}\n"
+                f"EMA slope: {regime['ema_slope']:+.6f}\n"
+                f"ATR%: {regime['atr_pct']:.4f}\n"
+                f"ExhaustionDir: {regime['exhaustion_dir']:.2f}"
+            )
+        except Exception as e:
+            self.telegram.send(f"Error regime: {e}")
+
+    def _cmd_ai(self):
+        """Handle /ai — force AI analysis now."""
+        if self._ai_advisor_thread and self._ai_advisor_thread.is_alive():
+            self.telegram.send("\U0001F916 AI Advisor ya en curso...")
+            return
+        self.telegram.send("\U0001F916 Consultando DeepSeek V3...")
+        self._ai_advisor_thread = threading.Thread(
+            target=self._run_ai_advisor,
+            daemon=True,
+            name="ai-advisor-manual",
+        )
+        self._ai_advisor_thread.start()
+
+    def _cmd_config(self):
+        """Handle /config — show current active config."""
+        from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param, LEVERAGE
+        params = get_all_optimizable()
+        skip_h = list(get_param("SKIP_HOURS", SKIP_HOURS))
+        skip_str = ", ".join(f"{h}:00" for h in sorted(skip_h)) if skip_h else "ninguna"
+
+        # Check if using optimized config
+        active_path = self.optimizer.active_config_path if self.optimizer else None
+        source = "Optimizada" if (active_path and active_path.exists()) else "Default (EthTop1)"
+
+        self.telegram.send(
+            f"\U0001F527 <b>CONFIG ACTIVA</b> ({source})\n"
+            f"{'=' * 28}\n\n"
+            f"SL: {params.get('ATR_SL_MULTIPLIER', '?')} ATR\n"
+            f"TP: {params.get('ATR_TP1_MULTIPLIER', '?')} ATR\n"
+            f"Leverage: {get_param('LEVERAGE', LEVERAGE)}x\n"
+            f"Min signal: {params.get('MIN_SIGNAL_SCORE', '?')}\n"
+            f"Min RR: {params.get('MIN_RR_RATIO', '?')}\n"
+            f"Skip horas UTC: [{skip_str}]\n"
+            f"Skip dias: {list(get_param('SKIP_DAYS', SKIP_DAYS))}\n\n"
+            f"Top pesos:\n"
+            f"  EMA align: {params.get('WEIGHT_EMA_ALIGNMENT', '?')}\n"
+            f"  ADX: {params.get('WEIGHT_ADX', '?')}\n"
+            f"  RSI: {params.get('WEIGHT_RSI', '?')}\n"
+            f"  MACD: {params.get('WEIGHT_MACD_POSITIVE', '?')}\n"
+            f"  StochRSI: {params.get('WEIGHT_STOCHRSI_BOUNCE', '?')}"
+        )
 
     def _check_ai_advisor_time(self):
         """Check if it's time for AI advisor (00:00-01:00 AM UTC window).

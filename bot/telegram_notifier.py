@@ -10,7 +10,7 @@ Features:
 import logging
 import threading
 import time
-from typing import Optional, Callable
+from typing import Optional, Callable, Dict
 from datetime import datetime, timezone
 
 import requests
@@ -44,10 +44,34 @@ class TelegramBot:
         self.on_start: Optional[Callable] = None
         self.on_status: Optional[Callable] = None
         self.on_optimize: Optional[Callable] = None
+        self.on_regime: Optional[Callable] = None
+        self.on_ai: Optional[Callable] = None
+        self.on_config: Optional[Callable] = None
+
+        # Anti-spam: track last messages to avoid duplicates
+        self._last_messages: Dict[str, float] = {}  # hash -> timestamp
+        self._spam_cooldown = 300  # 5 minutes between identical messages
 
     # ── Send message ──────────────────────────────────────
 
-    def send(self, text: str, parse_mode: str = "HTML") -> bool:
+    def send(self, text: str, parse_mode: str = "HTML", force: bool = False) -> bool:
+        """Send message. Deduplicates identical messages within 5 min cooldown."""
+        # Anti-spam check (skip for forced/command responses)
+        if not force:
+            msg_hash = str(hash(text[:100]))  # Hash first 100 chars
+            now = time.time()
+            last_sent = self._last_messages.get(msg_hash, 0)
+            if now - last_sent < self._spam_cooldown:
+                logger.debug("Telegram spam filter: duplicate message suppressed")
+                return True  # Pretend it was sent
+            self._last_messages[msg_hash] = now
+            # Clean old entries (keep last 50)
+            if len(self._last_messages) > 50:
+                sorted_msgs = sorted(self._last_messages.items(), key=lambda x: x[1])
+                self._last_messages = dict(sorted_msgs[-50:])
+        return self._do_send(text, parse_mode)
+
+    def _do_send(self, text: str, parse_mode: str = "HTML") -> bool:
         if not self.token or not self.chat_id:
             logger.warning("Telegram not configured — skipping notification")
             return False
@@ -144,14 +168,38 @@ class TelegramBot:
             else:
                 self.send("\U0001F9EC Optimizacion no disponible")
 
+        elif cmd == "/regime":
+            if self.on_regime:
+                self.on_regime()
+            else:
+                self.send("\U0001F30D Regime detection no disponible")
+
+        elif cmd == "/ai":
+            if self.on_ai:
+                self.on_ai()
+            else:
+                self.send("\U0001F916 AI Advisor no disponible")
+
+        elif cmd == "/config":
+            if self.on_config:
+                self.on_config()
+            else:
+                self.send("\U0001F527 Config no disponible")
+
         elif cmd.startswith("/"):
             self.send(
-                "\U0001F4CB <b>Comandos disponibles:</b>\n"
+                "\U0001F4CB <b>Comandos disponibles:</b>\n\n"
+                "<b>Control:</b>\n"
                 "/start — Reanudar trading\n"
                 "/pause — Pausar (no abre trades)\n"
-                "/stop — Apagar bot completamente\n"
+                "/stop — Apagar bot completamente\n\n"
+                "<b>Info:</b>\n"
                 "/status — Estado actual del bot\n"
-                "/optimize — Forzar optimizacion ahora"
+                "/config — Config activa (SL/TP/Lev)\n"
+                "/regime — Regimen de mercado actual\n\n"
+                "<b>AI + Optimizacion:</b>\n"
+                "/ai — Pedir analisis DeepSeek ahora\n"
+                "/optimize — Forzar optimizacion Optuna\n"
             )
 
     # ── Formatted Notifications ───────────────────────────
