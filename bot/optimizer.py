@@ -816,10 +816,24 @@ class AutoOptimizer:
                 current_cfg["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
                 current_cfg["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
 
+                # Download daily candles for macro trend analysis
+                df_daily = None
+                try:
+                    from bot.config import SYMBOL
+                    raw_daily = self.client.get_klines(SYMBOL, "1d", limit=30)
+                    if raw_daily:
+                        df_daily = self.bot._parse_klines(raw_daily) if self.bot else None
+                        if df_daily is not None and len(df_daily) > 0:
+                            df_daily = apply_all_indicators(df_daily, include_smc=False)
+                            logger.info(f"  Daily candles: {len(df_daily)} days loaded for macro trend")
+                except Exception as e:
+                    logger.warning(f"  Could not load daily candles: {e}")
+
                 ai_suggestions = ai_advisor.analyze_market(
                     regime=current_regime,
                     recent_candles=df_recent,
                     current_params=current_cfg,
+                    daily_candles=df_daily,
                 )
                 self._ai_suggestions = ai_suggestions  # Used by _suggest_params
 

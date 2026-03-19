@@ -61,8 +61,9 @@ class AIStrategyAdvisor:
         regime: Dict,
         recent_candles: pd.DataFrame,
         current_params: Dict,
+        daily_candles: Optional[pd.DataFrame] = None,
     ) -> str:
-        """Build a concise market summary for the AI."""
+        """Build a concise market summary for the AI, including daily timeframe."""
         # Price action summary
         if len(recent_candles) > 0:
             close = recent_candles["close"]
@@ -90,6 +91,57 @@ class AIStrategyAdvisor:
             high_24h = low_24h = 0
             candle_detail = ["  No data"]
 
+        # ── DAILY TIMEFRAME (macro trend) ──
+        daily_section = ""
+        if daily_candles is not None and len(daily_candles) >= 3:
+            daily_detail = []
+            last_days = daily_candles.tail(7)
+            for idx, row in last_days.iterrows():
+                o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
+                direction = "BULL" if c > o else "BEAR"
+                change_pct = ((c - o) / o) * 100
+                date_str = idx.strftime('%m-%d') if hasattr(idx, 'strftime') else str(idx)[:10]
+                daily_detail.append(f"  {date_str}: {direction} {change_pct:+.2f}% O={o:.2f} C={c:.2f} H={h:.2f} L={l:.2f}")
+
+            # Calculate multi-day trend
+            close_3d = float(daily_candles["close"].iloc[-1])
+            open_3d = float(daily_candles["close"].iloc[-4]) if len(daily_candles) >= 4 else float(daily_candles["open"].iloc[-3])
+            change_3d = ((close_3d - open_3d) / open_3d) * 100
+
+            close_7d = float(daily_candles["close"].iloc[-1])
+            open_7d = float(daily_candles["close"].iloc[-8]) if len(daily_candles) >= 8 else float(daily_candles["open"].iloc[0])
+            change_7d = ((close_7d - open_7d) / open_7d) * 100
+
+            # Daily EMA alignment if available
+            daily_ema_str = ""
+            if "ema_fast" in daily_candles.columns:
+                d_ef = float(daily_candles["ema_fast"].iloc[-1])
+                d_em = float(daily_candles["ema_mid"].iloc[-1])
+                d_es = float(daily_candles["ema_slow"].iloc[-1])
+                if d_ef > d_em > d_es:
+                    daily_ema_str = "BULLISH (fast > mid > slow)"
+                elif d_ef < d_em < d_es:
+                    daily_ema_str = "BEARISH (fast < mid < slow)"
+                else:
+                    daily_ema_str = f"MIXED (fast={d_ef:.0f} mid={d_em:.0f} slow={d_es:.0f})"
+
+            # Include today's intraday change (daily candle not closed yet)
+            today_open = float(daily_candles["open"].iloc[-1])
+            today_current = price_now if price_now > 0 else float(daily_candles["close"].iloc[-1])
+            today_change = ((today_current - today_open) / today_open) * 100
+
+            daily_section = f"""
+DAILY TIMEFRAME (MACRO TREND - THIS IS THE MOST IMPORTANT DATA):
+  TODAY (in progress): {today_change:+.2f}% (open={today_open:.2f}, current={today_current:.2f})
+  3-day change: {change_3d:+.2f}%
+  7-day change: {change_7d:+.2f}%
+  Daily EMA alignment: {daily_ema_str}
+  Last 7 daily candles:
+{chr(10).join(daily_detail)}
+  WARNING: If 3-day change is negative (e.g. -5% or worse), the macro trend is BEARISH.
+  In a bearish macro, bias MUST be SHORT unless there are extreme oversold signals (RSI<25).
+"""
+
         # Indicators from recent candles
         indicators = {}
         for col in ["rsi", "adx", "macd", "ema_fast", "ema_mid", "ema_slow", "bb_pctb", "bb_width",
@@ -99,7 +151,7 @@ class AIStrategyAdvisor:
                 if pd.notna(val):
                     indicators[col] = round(float(val), 4)
 
-        # EMA alignment
+        # EMA alignment (15m)
         ema_f = indicators.get("ema_fast", 0)
         ema_m = indicators.get("ema_mid", 0)
         ema_s = indicators.get("ema_slow", 0)
@@ -118,7 +170,7 @@ PRICE ACTION (last 24h):
   Current price: ${price_now:.2f}
   24h change: {price_change_pct:+.2f}%
   24h range: ${low_24h:.2f} - ${high_24h:.2f} ({range_pct:.2f}%)
-
+{daily_section}
 LAST 5 CANDLES (15min):
 {chr(10).join(candle_detail)}
 
@@ -129,7 +181,7 @@ REGIME DETECTION (our system):
   Exhaustion: {regime.get('exhaustion_label', '?')} (direction: {regime.get('exhaustion_dir', 0.5):.2f}, 0=oversold, 1=overbought)
   EMA slope: {regime.get('ema_slope', 0):+.6f}
 
-KEY INDICATORS:
+KEY INDICATORS (15min):
   RSI(14): {indicators.get('rsi', '?')}
   ADX: {indicators.get('adx', '?')}
   MACD: {indicators.get('macd', '?')}
@@ -137,7 +189,7 @@ KEY INDICATORS:
   BB %B: {indicators.get('bb_pctb', '?')} (>1=above upper, <0=below lower)
   BB Width: {indicators.get('bb_width', '?')}
   ATR%: {indicators.get('atr_pct', '?')}
-  EMA alignment: {ema_alignment}
+  EMA alignment (15m): {ema_alignment}
   VWAP: {indicators.get('vwap', '?')}
 
 CURRENT STRATEGY PARAMETERS:
@@ -150,46 +202,57 @@ CURRENT STRATEGY PARAMETERS:
         return summary
 
     def _build_system_prompt(self) -> str:
-        return """You are an expert crypto quantitative trading analyst specializing in ETH perpetual futures.
+        return """You are an elite crypto quant trader. You trade ETHUSDT perpetual futures with leverage.
+Your strategy runs for the NEXT 24 HOURS only. Tomorrow you get new data and can change everything.
 
-Your job: analyze the current market state and suggest optimal strategy parameters for the NEXT 24 HOURS.
+CRITICAL THINKING PROCESS:
+1. Look at the DAILY TIMEFRAME first - this is the macro trend. If daily shows -9% in 3 days, the macro trend is BEARISH. Period.
+2. Look at 4H and 1H for entry timing
+3. Look at 15M for precise entries
+4. The DAILY trend overrides lower timeframes for bias direction
+5. Find what happened historically when indicators looked like this - what worked?
 
-You must think about:
-1. What happened historically when the market looked like this? Did it reverse or continue?
-2. Is this a trending or ranging market? Should we use tight or wide stops?
-3. Are we near support/resistance? Overbought/oversold?
-4. What's the optimal bias (long/short/neutral) given exhaustion levels?
-5. How aggressive should the strategy be given volatility?
+MANDATORY REQUIREMENTS (your strategy MUST satisfy ALL of these):
+- Minimum 3 trades per day (you MUST suggest parameters that generate at least 3 trades)
+- Each trade must target minimum 1% profit (TP must be wide enough for 1%+ moves with leverage)
+- Leverage >= 3x (minimum, can go higher for strong trends)
+- SL <= 2.5 ATR (maximum, tighter is better for high leverage)
+- Must trade ALL days (no skip days allowed)
+- Can skip specific UTC hours for low-volatility periods
 
-HARD RULES (cannot violate):
-- Leverage >= 3 (minimum)
-- SL <= 2.5 ATR (maximum)
-- Must trade ALL days (no skip days)
-- Minimum 3 trades per day
-- Target minimum 5% daily return
-- Can skip hour blocks for low volatility periods
+HOW TO ENSURE 3+ TRADES/DAY:
+- Use min_signal_score between 4.0 and 6.5 (lower = more trades, not below 4.0)
+- Don't skip too many hours (max 4 consecutive hours skip)
+- Use ATR_TP <= 2.0 so trades close faster and new ones can open
+- If market is trending strongly, lower min_signal_score to catch more moves
 
-IMPORTANT ABOUT DIRECTION:
-- If RSI > 70 and BB%B > 0.9 -> market is OVERBOUGHT -> bias should lean SHORT (reversal likely)
-- If RSI < 30 and BB%B < 0.1 -> market is OVERSOLD -> bias should lean LONG (reversal likely)
-- If EMAs are bearish aligned AND RSI is dropping -> bias BEARISH (trend continuation short)
-- If EMAs are bullish aligned AND RSI is rising -> bias BULLISH (trend continuation long)
-- Don't just follow the current trend blindly - consider exhaustion!
+HOW TO ENSURE 1%+ PER TRADE:
+- With 3x leverage: need 0.33% price move minimum (TP >= 0.8 ATR usually)
+- With 5x leverage: need 0.20% price move (TP >= 0.5 ATR usually)
+- With 10x leverage: need 0.10% price move (TP >= 0.3 ATR usually)
+- Prefer higher leverage + tighter TP for faster trades when trending
 
-You MUST respond in EXACTLY this JSON format (no other text):
+DIRECTION LOGIC:
+- DAILY trend is bearish (multiple red days)? -> bias SHORT, period
+- DAILY trend is bullish (multiple green days)? -> bias LONG, period
+- RSI > 70 + overbought? -> SHORT (reversal)
+- RSI < 30 + oversold? -> LONG (reversal)
+- Ranging market? -> NEUTRAL with tighter parameters
+
+You MUST respond in EXACTLY this JSON format (no markdown, no other text):
 {
-  "analysis": "2-3 sentence analysis of current market state and what you expect in next 24h",
+  "analysis": "2-3 sentence analysis focusing on daily macro trend + what you expect next 24h",
   "bias": "LONG" or "SHORT" or "NEUTRAL",
-  "bias_strength": 0.0 to 1.0 (how confident in the bias direction),
+  "bias_strength": 0.0 to 1.0,
   "aggressiveness": "CONSERVATIVE" or "MODERATE" or "AGGRESSIVE",
   "confidence": 0 to 100,
   "sl_range": [min, max],
   "tp_range": [min, max],
   "leverage_range": [min, max],
-  "min_signal_score": 4.0 to 9.0,
-  "skip_hours_suggestion": [] or [list of UTC hours to avoid],
+  "min_signal_score": 4.0 to 6.5,
+  "skip_hours_suggestion": [],
   "key_levels": {"support": price, "resistance": price},
-  "reasoning": "Why this configuration for the next 24h based on historical patterns"
+  "reasoning": "Why these parameters guarantee 3+ trades/day with 1%+ each based on daily trend and history"
 }"""
 
     # ── Call DeepSeek API ───────────────────────────────────
@@ -341,6 +404,7 @@ You MUST respond in EXACTLY this JSON format (no other text):
         regime: Dict,
         recent_candles: pd.DataFrame,
         current_params: Dict,
+        daily_candles: Optional[pd.DataFrame] = None,
     ) -> Dict:
         """
         Ask DeepSeek V3.2 to analyze the market and suggest strategy parameters.
@@ -364,7 +428,7 @@ You MUST respond in EXACTLY this JSON format (no other text):
 
         # Build prompt
         system_prompt = self._build_system_prompt()
-        market_summary = self._build_market_summary(regime, recent_candles, current_params)
+        market_summary = self._build_market_summary(regime, recent_candles, current_params, daily_candles)
 
         user_message = f"""Analyze this market data and suggest the optimal strategy for the next 24 hours.
 
