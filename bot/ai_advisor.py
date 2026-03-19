@@ -28,6 +28,10 @@ logger = logging.getLogger("AIAdvisor")
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = "deepseek-chat"  # V3.2 unified model
 
+# HuggingFace Inference API (free fallback via Together provider)
+HF_API_URL = "https://router.huggingface.co/together/v1/chat/completions"
+HF_MODEL = "deepseek-ai/DeepSeek-V3"  # DeepSeek V3 on HF free tier
+
 
 class AIStrategyAdvisor:
     """Consults DeepSeek V3.2 for market analysis and strategy suggestions."""
@@ -40,13 +44,15 @@ class AIStrategyAdvisor:
 
     def __init__(self):
         self.api_key = os.getenv("DEEPSEEK_API_KEY", "")
+        self.hf_token = os.getenv("HF_TOKEN", "")
         self.project_root = Path(__file__).resolve().parent.parent
         self.history_dir = self.project_root / "data" / "ai_advisor_history"
         self.history_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def is_available(self) -> bool:
-        return bool(self.api_key and len(self.api_key) > 10)
+        """Available if DeepSeek key exists OR HF free tier (no token needed)."""
+        return bool(self.api_key and len(self.api_key) > 10) or True  # HF free always available
 
     # ── Build prompt with market data ───────────────────────
 
@@ -189,51 +195,94 @@ You MUST respond in EXACTLY this JSON format (no other text):
     # ── Call DeepSeek API ───────────────────────────────────
 
     def _call_deepseek(self, system_prompt: str, user_message: str) -> Optional[str]:
-        """Call DeepSeek V3.2 API."""
+        """Call DeepSeek V3.2 API, with HuggingFace free fallback."""
+        import requests
+
+        # Try DeepSeek direct API first
+        if self.api_key and len(self.api_key) > 10:
+            result = self._try_deepseek_direct(system_prompt, user_message)
+            if result is not None:
+                return result
+            logger.warning("DeepSeek direct API failed — trying HuggingFace free tier...")
+
+        # Fallback: HuggingFace free Inference API (DeepSeek V3 model)
+        return self._try_huggingface(system_prompt, user_message)
+
+    def _try_deepseek_direct(self, system_prompt: str, user_message: str) -> Optional[str]:
+        """Try DeepSeek's own API."""
         import requests
 
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
         }
-
         payload = {
             "model": DEEPSEEK_MODEL,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_message},
             ],
-            "temperature": 0.3,  # Low temperature for consistent analysis
+            "temperature": 0.3,
             "max_tokens": 1500,
             "response_format": {"type": "json_object"},
         }
 
+        try:
+            response = requests.post(DEEPSEEK_API_URL, headers=headers, json=payload, timeout=60)
+            if response.status_code == 200:
+                content = response.json()["choices"][0]["message"]["content"]
+                logger.info(f"DeepSeek direct: OK ({len(content)} chars)")
+                return content
+            else:
+                logger.warning(f"DeepSeek direct: {response.status_code} — {response.text[:150]}")
+                return None
+        except Exception as e:
+            logger.warning(f"DeepSeek direct failed: {e}")
+            return None
+
+    def _try_huggingface(self, system_prompt: str, user_message: str) -> Optional[str]:
+        """Try HuggingFace free Inference API with DeepSeek V3 model."""
+        import requests
+
+        headers = {"Content-Type": "application/json"}
+        if self.hf_token:
+            headers["Authorization"] = f"Bearer {self.hf_token}"
+
+        payload = {
+            "model": HF_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            "temperature": 0.3,
+            "max_tokens": 1500,
+        }
+
         for attempt in range(3):
             try:
-                response = requests.post(
-                    DEEPSEEK_API_URL,
-                    headers=headers,
-                    json=payload,
-                    timeout=60,
-                )
+                response = requests.post(HF_API_URL, headers=headers, json=payload, timeout=120)
 
                 if response.status_code == 200:
                     data = response.json()
                     content = data["choices"][0]["message"]["content"]
-                    logger.info(f"DeepSeek response received ({len(content)} chars)")
+                    logger.info(f"HuggingFace DeepSeek V3: OK ({len(content)} chars)")
                     return content
                 elif response.status_code == 429:
-                    logger.warning(f"DeepSeek rate limited - waiting 30s (attempt {attempt + 1}/3)")
+                    logger.warning(f"HF rate limited — waiting 30s (attempt {attempt + 1}/3)")
                     time.sleep(30)
+                elif response.status_code == 503:
+                    logger.warning(f"HF model loading — waiting 60s (attempt {attempt + 1}/3)")
+                    time.sleep(60)
                 else:
-                    logger.error(f"DeepSeek API error {response.status_code}: {response.text[:200]}")
-                    return None
+                    logger.error(f"HF API error {response.status_code}: {response.text[:200]}")
+                    # Try next attempt
+                    time.sleep(5)
 
             except requests.exceptions.Timeout:
-                logger.warning(f"DeepSeek timeout (attempt {attempt + 1}/3)")
+                logger.warning(f"HF timeout (attempt {attempt + 1}/3)")
                 time.sleep(10)
             except Exception as e:
-                logger.error(f"DeepSeek call failed: {e}")
+                logger.error(f"HF call failed: {e}")
                 return None
 
         return None
