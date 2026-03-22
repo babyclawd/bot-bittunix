@@ -708,6 +708,58 @@ class DualStrategyMerger:
 
         return final_params
 
+    def apply_ai_as_primary(
+        self,
+        ai_analysis: Dict,
+        current_params: Dict,
+    ) -> Dict:
+        """
+        When Optuna doesn't beat baseline, apply AI strategy as primary.
+        DeepSeek's analysis drives the key parameters directly.
+        """
+        final_params = dict(current_params)
+
+        ai_bias = ai_analysis.get("bias", "NEUTRAL")
+        ai_confidence = ai_analysis.get("confidence", 50) / 100.0
+
+        # Use AI's suggested ranges — take the midpoint
+        ai_sl_range = ai_analysis.get("sl_range", [1.5, 2.0])
+        ai_tp_range = ai_analysis.get("tp_range", [1.0, 2.5])
+        ai_lev_range = ai_analysis.get("leverage_range", [3, 7])
+        ai_min_signal = ai_analysis.get("min_signal_score", 5.5)
+        ai_skip_hours = ai_analysis.get("skip_hours_suggestion", [])
+
+        # Apply AI ranges directly (midpoint)
+        final_params["ATR_SL_MULTIPLIER"] = round(sum(ai_sl_range) / 2, 1)
+        final_params["ATR_TP1_MULTIPLIER"] = round(sum(ai_tp_range) / 2, 1)
+        final_params["LEVERAGE"] = max(3, round(sum(ai_lev_range) / 2))
+        final_params["MIN_SIGNAL_SCORE"] = round(ai_min_signal, 1)
+        final_params["SKIP_HOURS"] = ai_skip_hours
+
+        # Enforce hard caps
+        final_params["ATR_SL_MULTIPLIER"] = min(final_params["ATR_SL_MULTIPLIER"], 2.5)
+        final_params["LEVERAGE"] = max(final_params["LEVERAGE"], 3)
+        final_params["SKIP_DAYS"] = []  # Never skip days
+
+        # If AI has high confidence, be more aggressive
+        if ai_confidence > 0.7:
+            final_params["LEVERAGE"] = max(final_params["LEVERAGE"], round(ai_lev_range[1]))
+            final_params["MIN_SIGNAL_SCORE"] = max(4.0, ai_min_signal - 0.5)  # Lower bar = more trades
+
+        final_params["_ai_bias"] = ai_bias
+        final_params["_ai_confidence_pct"] = int(ai_confidence * 100)
+        final_params["_merge_note"] = f"AI-primary: Optuna didn't improve, applying DeepSeek {ai_bias} strategy"
+
+        logger.info(
+            f"AI as primary: bias={ai_bias} ({ai_confidence:.0%}), "
+            f"SL={final_params['ATR_SL_MULTIPLIER']}, "
+            f"TP={final_params['ATR_TP1_MULTIPLIER']}, "
+            f"Lev={final_params['LEVERAGE']}, "
+            f"MinSignal={final_params['MIN_SIGNAL_SCORE']}"
+        )
+
+        return final_params
+
     def format_merge_telegram(
         self,
         ai_analysis: Dict,

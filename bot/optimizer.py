@@ -449,22 +449,8 @@ class AutoOptimizer:
         # NO SKIP_DAYS — opera todos los días
         params["SKIP_DAYS"] = []
 
-        # SKIP_HOURS (UTC) — puede evitar 1 bloque de 4h de baja volatilidad
-        # 6 bloques: 0-3, 4-7, 8-11, 12-15, 16-19, 20-23, o "NONE" (no skip)
-        hour_blocks = {
-            "NONE": [],
-            "H_00_03": list(range(0, 4)),
-            "H_04_07": list(range(4, 8)),
-            "H_08_11": list(range(8, 12)),
-            "H_12_15": list(range(12, 16)),
-            "H_16_19": list(range(16, 20)),
-            "H_20_23": list(range(20, 24)),
-        }
-        chosen_block = trial.suggest_categorical(
-            "SKIP_HOUR_BLOCK",
-            ["NONE", "H_00_03", "H_04_07", "H_08_11", "H_12_15", "H_16_19", "H_20_23"]
-        )
-        params["SKIP_HOURS"] = hour_blocks[chosen_block]
+        # SKIP_HOURS (UTC) — desactivado a petición del usuario
+        params["SKIP_HOURS"] = []
 
         return params
 
@@ -744,18 +730,8 @@ class AutoOptimizer:
         # No SKIP_DAYS — opera todos los días
         params["SKIP_DAYS"] = []
 
-        # Reconstruct SKIP_HOURS from single chosen block
-        hour_blocks = {
-            "NONE": [],
-            "H_00_03": list(range(0, 4)),
-            "H_04_07": list(range(4, 8)),
-            "H_08_11": list(range(8, 12)),
-            "H_12_15": list(range(12, 16)),
-            "H_16_19": list(range(16, 20)),
-            "H_20_23": list(range(20, 24)),
-        }
-        chosen_block = best_trial.params.get("SKIP_HOUR_BLOCK", "NONE")
-        params["SKIP_HOURS"] = hour_blocks.get(chosen_block, [])
+        # SKIP_HOURS desactivado
+        params["SKIP_HOURS"] = []
 
         return params
 
@@ -981,53 +957,75 @@ class AutoOptimizer:
                 f"trades={val_result.total_trades} ({val_trades_per_day:.1f}/day)"
             )
 
-            # 8. Merge with AI advisor and apply if better
-            if val_score > baseline_score:
-                logger.info("Step 8/8: NEW CONFIG IS BETTER — merging with AI advisor...")
-                from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
-                old_params = get_all_optimizable()
-                old_params["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
-                old_params["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
-                self._save_config_snapshot(old_params, "before_optimization")
+            # 8. ALWAYS apply new strategy — DeepSeek + Optuna merge
+            # The strategy must change daily (24h validity). Never keep stale config.
+            optuna_is_better = val_score > baseline_score
+            ai_analysis = getattr(self, "_ai_suggestions", None)
+            has_ai = ai_analysis and ai_analysis.get("source") == "deepseek"
 
-                # Merge Optuna params with AI suggestions
-                ai_analysis = getattr(self, "_ai_suggestions", None)
-                if ai_analysis and ai_analysis.get("source") == "deepseek":
-                    from bot.ai_advisor import DualStrategyMerger
-                    merger = DualStrategyMerger()
-                    final_params = merger.merge_strategies(ai_analysis, best_params, new_metrics)
-                    logger.info(
-                        f"AI+Optuna merged: SL={final_params.get('ATR_SL_MULTIPLIER')}, "
-                        f"TP={final_params.get('ATR_TP1_MULTIPLIER')}, "
-                        f"Lev={final_params.get('LEVERAGE')}"
-                    )
-
-                    # Send merge comparison to Telegram
-                    if self.bot and hasattr(self.bot, "telegram"):
-                        self.bot.telegram.send(
-                            merger.format_merge_telegram(ai_analysis, best_params, final_params)
-                        )
-                else:
-                    final_params = best_params
-                    logger.info("No AI analysis available — using pure Optuna params")
-
-                # Add regime metadata
-                final_params["_regime"] = {
-                    "vol": current_regime["vol_label"],
-                    "trend": current_regime["trend_label"],
-                    "momentum": current_regime["momentum_label"],
-                    "exhaustion": current_regime["exhaustion_label"],
-                    "rsi": current_regime["rsi"],
-                    "optimized_at": datetime.now(timezone.utc).isoformat(),
-                    "valid_until": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
-                }
-                self._apply_new_config(final_params)
-                self._save_config_snapshot(final_params, "after_optimization")
-
-                self._notify_results(baseline_metrics, new_metrics, final_params, applied=True)
+            if optuna_is_better:
+                logger.info("Step 8/8: Optuna found better config — merging with AI advisor...")
+            elif has_ai:
+                logger.info("Step 8/8: Optuna didn't beat baseline — APPLYING AI strategy as primary...")
             else:
-                logger.info("Current config is still optimal — no changes")
+                logger.info("Step 8/8: No AI, Optuna didn't improve — keeping current config")
                 self._notify_results(baseline_metrics, new_metrics, best_params, applied=False)
+                elapsed = (time.time() - start_time) / 60
+                logger.info(f"Optimization completed in {elapsed:.1f} minutes")
+                logger.info("=" * 50)
+                return
+
+            from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
+            old_params = get_all_optimizable()
+            old_params["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
+            old_params["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
+            self._save_config_snapshot(old_params, "before_optimization")
+
+            if has_ai:
+                from bot.ai_advisor import DualStrategyMerger
+                merger = DualStrategyMerger()
+
+                if optuna_is_better:
+                    # Both sources available, Optuna won — merge both
+                    final_params = merger.merge_strategies(ai_analysis, best_params, new_metrics)
+                    final_params["_strategy_source"] = "AI+Optuna merged"
+                else:
+                    # Optuna lost but AI has a view — use AI as primary,
+                    # apply AI ranges to current params (trust the AI direction)
+                    final_params = merger.apply_ai_as_primary(ai_analysis, old_params)
+                    final_params["_strategy_source"] = "AI-primary (Optuna didn't improve)"
+
+                logger.info(
+                    f"Final config: SL={final_params.get('ATR_SL_MULTIPLIER')}, "
+                    f"TP={final_params.get('ATR_TP1_MULTIPLIER')}, "
+                    f"Lev={final_params.get('LEVERAGE')}"
+                )
+
+                if self.bot and hasattr(self.bot, "telegram"):
+                    self.bot.telegram.send(
+                        merger.format_merge_telegram(ai_analysis, best_params, final_params)
+                    )
+            else:
+                final_params = best_params
+                final_params["_strategy_source"] = "Optuna-only"
+                logger.info("No AI analysis available — using pure Optuna params")
+
+            # Add regime metadata
+            final_params["_ai_bias"] = ai_analysis.get("bias", "UNKNOWN") if has_ai else "NO_AI"
+            final_params["_ai_confidence_pct"] = ai_analysis.get("confidence", 0) if has_ai else 0
+            final_params["_regime"] = {
+                "vol": current_regime["vol_label"],
+                "trend": current_regime["trend_label"],
+                "momentum": current_regime["momentum_label"],
+                "exhaustion": current_regime["exhaustion_label"],
+                "rsi": current_regime["rsi"],
+                "optimized_at": datetime.now(timezone.utc).isoformat(),
+                "valid_until": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+            }
+            self._apply_new_config(final_params)
+            self._save_config_snapshot(final_params, "after_optimization")
+
+            self._notify_results(baseline_metrics, new_metrics, final_params, applied=True)
 
             elapsed = (time.time() - start_time) / 60
             logger.info(f"Optimization completed in {elapsed:.1f} minutes")

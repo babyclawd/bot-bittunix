@@ -86,6 +86,10 @@ class TradingBot:
         # so we must NEVER try to "fix" TP/SL — it can REMOVE the SL
         self._tpsl_confirmed_position_id: Optional[str] = None
 
+        # Consecutive failure tracking — cooldown after 3 failures
+        self._consecutive_failures: int = 0
+        self._failure_cooldown_until: float = 0
+
         # Auto-optimizer
         self.optimizer = AutoOptimizer(bot_instance=self) if HAS_OPTUNA else None
         self.last_optimization_date: Optional[str] = None
@@ -251,8 +255,47 @@ class TradingBot:
 
             # Coin-M: qty is integer contracts; Linear: qty is ETH with 3 decimals
             qty_str = f"{int(sizing.quantity)}" if IS_COIN_M else f"{sizing.quantity:.3f}"
-            tp_str = f"{signal.take_profit:.2f}"
-            sl_str = f"{signal.stop_loss:.2f}"
+
+            # ── VALIDATE TP/SL BEFORE SENDING ────────────────────────
+            # Fetch live price to make sure TP is on the correct side
+            try:
+                ticker = self.client.get_ticker(SYMBOL)
+                live_price = float(ticker.get("last", 0) or 0)
+            except Exception:
+                live_price = signal.entry_price
+
+            tp_price = signal.take_profit
+            sl_price = signal.stop_loss
+            atr = signal.atr
+
+            if side == "SELL":
+                # SHORT: TP must be BELOW live price, SL must be ABOVE
+                if tp_price >= live_price:
+                    tp_price = live_price - (atr * get_param("ATR_TP1_MULTIPLIER", 1.3))
+                    logger.warning(f"TP was above live price for SHORT — recalculated from live: TP={tp_price:.2f}")
+                if sl_price <= live_price:
+                    sl_price = live_price + (atr * get_param("ATR_SL_MULTIPLIER", 2.5))
+            else:
+                # LONG: TP must be ABOVE live price, SL must be BELOW
+                if tp_price <= live_price:
+                    tp_price = live_price + (atr * get_param("ATR_TP1_MULTIPLIER", 1.3))
+                    logger.warning(f"TP was below live price for LONG — recalculated from live: TP={tp_price:.2f}")
+                if sl_price >= live_price:
+                    sl_price = live_price - (atr * get_param("ATR_SL_MULTIPLIER", 2.5))
+
+            # Enforce minimum R:R of 0.8:1 (TP distance >= 80% of SL distance)
+            tp_dist = abs(tp_price - live_price)
+            sl_dist = abs(sl_price - live_price)
+            if sl_dist > 0 and tp_dist / sl_dist < 0.8:
+                tp_dist = sl_dist * 0.8
+                if side == "SELL":
+                    tp_price = live_price - tp_dist
+                else:
+                    tp_price = live_price + tp_dist
+                logger.warning(f"R:R too low — adjusted TP to {tp_price:.2f} for min 0.8:1 ratio")
+
+            tp_str = f"{tp_price:.2f}"
+            sl_str = f"{sl_price:.2f}"
 
             if PAPER_TRADING:
                 logger.info(f"[PAPER] {side} {qty_str} {SYMBOL} SL={sl_str} TP={tp_str}")
@@ -260,8 +303,6 @@ class TradingBot:
                 return True
 
             # ── PLACE ORDER WITH TP/SL INLINE ──────────────────────────
-            # TP/SL go in the SAME API call as the order.
-            # This guarantees the position is NEVER without protection.
             result = self.client.place_order(
                 symbol=SYMBOL, side=side, qty=qty_str,
                 order_type="MARKET", trade_side="OPEN",
@@ -785,10 +826,30 @@ class TradingBot:
                         f"Signal skipped: TP {signal.take_profit:.2f} >= price {current_price:.2f} (already past TP)"
                     )
                 else:
-                    logger.info("VALID SIGNAL — Opening position")
-                    for reason in signal.reasons:
-                        logger.info(f"  > {reason}")
-                    self.open_position(signal)
+                    # Check consecutive failure cooldown
+                    import time as _t
+                    if self._consecutive_failures >= 3 and _t.time() < self._failure_cooldown_until:
+                        remaining = int(self._failure_cooldown_until - _t.time())
+                        logger.warning(
+                            f"In cooldown ({self._consecutive_failures} consecutive failures). "
+                            f"Waiting {remaining}s before next attempt."
+                        )
+                    else:
+                        if self._consecutive_failures >= 3:
+                            self._consecutive_failures = 0  # Cooldown expired, reset
+                        logger.info("VALID SIGNAL — Opening position")
+                        for reason in signal.reasons:
+                            logger.info(f"  > {reason}")
+                        success = self.open_position(signal)
+                        if success:
+                            self._consecutive_failures = 0
+                        else:
+                            self._consecutive_failures += 1
+                            if self._consecutive_failures >= 3:
+                                self._failure_cooldown_until = _t.time() + 300  # 5 min cooldown
+                                logger.warning(
+                                    f"3 consecutive failures — entering 5 min cooldown"
+                                )
 
         except Exception as e:
             error_msg = f"Bot loop error: {e}"
