@@ -89,6 +89,7 @@ class TradingBot:
         # Consecutive failure tracking — cooldown after 3 failures
         self._consecutive_failures: int = 0
         self._failure_cooldown_until: float = 0
+        self._skip_day_sleep: bool = False
 
         # Auto-optimizer
         self.optimizer = AutoOptimizer(bot_instance=self) if HAS_OPTUNA else None
@@ -312,8 +313,7 @@ class TradingBot:
             logger.info(f"Order placed WITH TP/SL: {result} (TP={tp_str} SL={sl_str})")
 
             # Wait for position to appear to track it
-            import time as _time
-            _time.sleep(1)  # Give exchange time to fill
+            time.sleep(1)  # Give exchange time to fill
 
             pos_id = None
             real_entry = None
@@ -325,7 +325,7 @@ class TradingBot:
                     pos_id = pos_data.get("positionId", "")
                     real_entry = float(pos_data.get("avgOpenPrice", pos_data.get("entryPrice", 0)))
                     break
-                _time.sleep(1)
+                time.sleep(1)
 
             # Mark position open (prevent duplicate trades next cycle)
             if pos_data:
@@ -378,6 +378,7 @@ class TradingBot:
                 logger.warning("Could not find position after order fill — inline TP/SL should still be active")
 
             # Track position for management
+            order_id = result.get("orderId", "") if isinstance(result, dict) else ""
             track_id = pos_id or order_id
             # Use real entry price for tracking if available
             entry_for_track = real_entry if (real_entry and real_entry > 0) else signal.entry_price
@@ -827,9 +828,8 @@ class TradingBot:
                     )
                 else:
                     # Check consecutive failure cooldown
-                    import time as _t
-                    if self._consecutive_failures >= 3 and _t.time() < self._failure_cooldown_until:
-                        remaining = int(self._failure_cooldown_until - _t.time())
+                    if self._consecutive_failures >= 3 and time.time() < self._failure_cooldown_until:
+                        remaining = int(self._failure_cooldown_until - time.time())
                         logger.warning(
                             f"In cooldown ({self._consecutive_failures} consecutive failures). "
                             f"Waiting {remaining}s before next attempt."
@@ -846,7 +846,7 @@ class TradingBot:
                         else:
                             self._consecutive_failures += 1
                             if self._consecutive_failures >= 3:
-                                self._failure_cooldown_until = _t.time() + 300  # 5 min cooldown
+                                self._failure_cooldown_until = time.time() + 300  # 5 min cooldown
                                 logger.warning(
                                     f"3 consecutive failures — entering 5 min cooldown"
                                 )

@@ -103,14 +103,13 @@ class AIStrategyAdvisor:
                 date_str = idx.strftime('%m-%d') if hasattr(idx, 'strftime') else str(idx)[:10]
                 daily_detail.append(f"  {date_str}: {direction} {change_pct:+.2f}% O={o:.2f} C={c:.2f} H={h:.2f} L={l:.2f}")
 
-            # Calculate multi-day trend
-            close_3d = float(daily_candles["close"].iloc[-1])
-            open_3d = float(daily_candles["close"].iloc[-4]) if len(daily_candles) >= 4 else float(daily_candles["open"].iloc[-3])
-            change_3d = ((close_3d - open_3d) / open_3d) * 100
+            # Calculate multi-day trend (current close vs open N days ago)
+            current_close = float(daily_candles["close"].iloc[-1])
+            open_3d = float(daily_candles["open"].iloc[-3]) if len(daily_candles) >= 3 else float(daily_candles["open"].iloc[0])
+            change_3d = ((current_close - open_3d) / open_3d) * 100
 
-            close_7d = float(daily_candles["close"].iloc[-1])
-            open_7d = float(daily_candles["close"].iloc[-8]) if len(daily_candles) >= 8 else float(daily_candles["open"].iloc[0])
-            change_7d = ((close_7d - open_7d) / open_7d) * 100
+            open_7d = float(daily_candles["open"].iloc[-7]) if len(daily_candles) >= 7 else float(daily_candles["open"].iloc[0])
+            change_7d = ((current_close - open_7d) / open_7d) * 100
 
             # Daily EMA alignment if available
             daily_ema_str = ""
@@ -689,6 +688,7 @@ class DualStrategyMerger:
 
         # Enforce hard caps
         final_params["ATR_SL_MULTIPLIER"] = min(final_params["ATR_SL_MULTIPLIER"], 2.5)
+        final_params["ATR_TP1_MULTIPLIER"] = min(final_params["ATR_TP1_MULTIPLIER"], 4.0)
         final_params["LEVERAGE"] = max(final_params["LEVERAGE"], 3)
         final_params["SKIP_DAYS"] = []  # Never skip days
 
@@ -738,13 +738,14 @@ class DualStrategyMerger:
 
         # Enforce hard caps
         final_params["ATR_SL_MULTIPLIER"] = min(final_params["ATR_SL_MULTIPLIER"], 2.5)
+        final_params["ATR_TP1_MULTIPLIER"] = min(final_params["ATR_TP1_MULTIPLIER"], 4.0)
         final_params["LEVERAGE"] = max(final_params["LEVERAGE"], 3)
         final_params["SKIP_DAYS"] = []  # Never skip days
 
         # If AI has high confidence, be more aggressive
         if ai_confidence > 0.7:
             final_params["LEVERAGE"] = max(final_params["LEVERAGE"], round(ai_lev_range[1]))
-            final_params["MIN_SIGNAL_SCORE"] = max(4.0, ai_min_signal - 0.5)  # Lower bar = more trades
+            final_params["MIN_SIGNAL_SCORE"] = min(ai_min_signal - 0.5, 5.0)  # Lower bar = more trades
 
         final_params["_ai_bias"] = ai_bias
         final_params["_ai_confidence_pct"] = int(ai_confidence * 100)

@@ -560,22 +560,35 @@ class StrategyEngine:
         min_signals = 3
         confidence_mult = 0.6  # Reduced confidence vs 4H
 
+        # Hysteresis: to FLIP direction, need margin of 2+ signals
+        # To MAINTAIN current direction, just need min_signals
+        prev_1h = getattr(self, "_1h_trend_state", TrendState.RANGING)
+        margin_to_flip = 2  # Must beat opposite by 2 to change direction
+
+        new_trend = TrendState.RANGING
         if bull_signals >= min_signals and bull_signals > bear_signals:
-            trend = TrendState.BULLISH
+            if prev_1h == TrendState.BULLISH or (bull_signals - bear_signals) >= margin_to_flip:
+                new_trend = TrendState.BULLISH
+        if bear_signals >= min_signals and bear_signals > bull_signals:
+            if prev_1h == TrendState.BEARISH or (bear_signals - bull_signals) >= margin_to_flip:
+                new_trend = TrendState.BEARISH
+
+        self._1h_trend_state = new_trend
+        trend = new_trend
+
+        if trend == TrendState.BULLISH:
             score = get_param("WEIGHT_EMA_ALIGNMENT", 1.5) * confidence_mult
-            reasons.append(f"1H FALLBACK: bullish ({bull_signals} signals, 4H was ranging)")
+            reasons.append(f"1H FALLBACK: bullish ({bull_signals} vs {bear_signals} signals)")
             if adx and adx > ADX_TREND_THRESHOLD:
                 score += get_param("WEIGHT_ADX", 1.5) * confidence_mult
                 reasons.append(f"1H ADX {adx:.1f} confirms trend")
-        elif bear_signals >= min_signals and bear_signals > bull_signals:
-            trend = TrendState.BEARISH
+        elif trend == TrendState.BEARISH:
             score = get_param("WEIGHT_EMA_ALIGNMENT", 1.5) * confidence_mult
-            reasons.append(f"1H FALLBACK: bearish ({bear_signals} signals, 4H was ranging)")
+            reasons.append(f"1H FALLBACK: bearish ({bear_signals} vs {bull_signals} signals)")
             if adx and adx > ADX_TREND_THRESHOLD:
                 score += get_param("WEIGHT_ADX", 1.5) * confidence_mult
                 reasons.append(f"1H ADX {adx:.1f} confirms trend")
         else:
-            trend = TrendState.RANGING
             reasons.append(f"1H also ranging (bull={bull_signals} bear={bear_signals})")
 
         return trend, score, reasons
