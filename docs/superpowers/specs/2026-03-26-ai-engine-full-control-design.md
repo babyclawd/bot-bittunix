@@ -1,7 +1,7 @@
 # AI Engine Full Control — Design Spec
 
 **Date:** 2026-03-26
-**Status:** Draft
+**Status:** Approved v3 (post-review)
 **Author:** Claude + Aitor
 
 ## Summary
@@ -12,7 +12,7 @@ Replace the indicator-based scoring strategy with DeepSeek V3.2 as the sole trad
 
 - DeepSeek has **full control** over all trading decisions: direction, entry, SL, TP, leverage, timing
 - No trading hour restrictions, no day-of-week filters — AI decides 24/7
-- Minimum 2 trades per day (enforced via prompt, not code)
+- Minimum 2 trades per day (enforced via prompt pressure, with escalating nudge after 20:00 UTC)
 - Maximum drawdown 5% of peak account balance (hard stop, enforced by code)
 - Shadow mode for first 24h (logs decisions without executing), then auto-switches to live
 - All notifications via Telegram
@@ -28,21 +28,23 @@ Hourly candle closes
   -> Build prompt with full context (price, indicators, account, position)
   -> Call DeepSeek V3.2 API (fallback: HuggingFace free tier)
   -> Parse JSON response
-  -> Validate action (sanity checks)
-  -> If SHADOW mode: log + Telegram notification
-  -> If LIVE mode: execute on Bitunix via existing client
+  -> Validate action (sanity checks + capital-at-risk check)
+  -> If SHADOW mode: update shadow tracker + Telegram notification
+  -> If LIVE mode: execute on Bitunix, verify execution, confirm SL placed
 ```
 
 ### Main Loop (every 30s, unchanged interval)
 
 ```
 run_once():
-  1. check_max_drawdown() -> if >= 5% -> FULL STOP + Telegram alert
-  2. If position open -> verify SL still active on exchange
-  3. If 1H candle just closed (minute == 00 or 01):
+  1. check_max_drawdown() -> if >= 5% -> close position + FULL STOP + Telegram
+  2. If position open -> verify SL still active on exchange (re-place if missing)
+  3. If shadow mode -> check shadow SL/TP hits against current price
+  4. If 1H candle just closed AND _last_ai_hour != current_hour:
        -> ai_engine.decide() -> execute or shadow-log
-  4. Check shadow timer -> if 24h passed -> switch to LIVE
-  5. Process Telegram commands
+       -> _last_ai_hour = current_hour
+  5. Check shadow timer -> if 24h passed -> send summary + switch to LIVE
+  6. Process Telegram commands
 ```
 
 ## New File: `bot/ai_engine.py`
@@ -53,45 +55,62 @@ The brain of the system. Responsibilities:
 
 **Constructor:**
 - Loads DeepSeek API key from env
-- Initializes shadow mode state
+- Initializes shadow mode state and shadow position tracker
 - Tracks daily trade count
-- Tracks peak balance for drawdown calculation
+- Loads peak balance from `data/peak_balance.json` (persisted across restarts)
+- Initializes `_last_ai_hour = current_hour` (skip first incomplete candle)
+- Loads `_api_calls_today` from `data/api_calls.json` (persisted, resets at 00:00 UTC)
 
 **Method: `decide(candles_1d, candles_4h, candles_1h, position_state, account_state) -> Dict`**
 
-1. Builds market data block from candles + indicators
-2. Builds account state block (balance, DD, trades today)
-3. Builds position block (if any open position)
-4. Calls DeepSeek with system prompt + data
-5. Parses and validates JSON response
-6. Returns validated action dict
+1. Check `_api_calls_today < AI_MAX_CALLS_PER_DAY` (30). If exceeded, return WAIT + Telegram alert
+2. Builds market data block from candles + indicators
+3. Builds account state block (balance, DD, trades today)
+4. Builds position block (if any open position)
+5. Calls DeepSeek with system prompt + data. Increments `_api_calls_today`
+6. Parses and validates JSON response
+7. Logs decision to `data/ai_decisions.jsonl` (all modes, including WAIT)
+8. Returns validated action dict
 
 **Method: `_build_prompt(market_data, account_state, position_state) -> str`**
 
-Constructs the user message with all data blocks.
+Constructs the user message with all data blocks. If `trades_today < 2` and `utc_hour >= 20`, appends escalating nudge to prompt (see System Prompt section).
 
 **Method: `_call_deepseek(system_prompt, user_message) -> Optional[str]`**
 
 Reuses existing DeepSeek + HuggingFace fallback logic from `ai_advisor.py`.
 
+**Note on HuggingFace fallback:** The HF model (`deepseek-ai/DeepSeek-V3`) may behave differently from DeepSeek V3.2 direct API. This is acceptable for advisory but carries higher risk for autonomous trading. If HF fallback is used, the action is logged with `"source": "huggingface"` for audit.
+
 **Method: `_validate_action(action, current_price, account_balance) -> Dict`**
 
 Sanity checks:
 - SL price must be on correct side of entry (below for LONG, above for SHORT)
-- SL distance cannot exceed 5% of entry price (prevents catastrophic loss)
+- **Capital-at-risk check**: `max_loss_pct = (sl_distance / entry_price) * leverage`. If `max_loss_pct > AI_MAX_DRAWDOWN_PCT` (5%), reject and return WAIT. This is the critical safety check that prevents a single trade from breaching the drawdown limit.
 - TP price must be on correct side of entry
-- Leverage must be between 2x and 20x
+- Leverage must be between AI_MIN_LEVERAGE and AI_MAX_LEVERAGE (clamped, not rejected)
 - Cannot open position if one already exists
 - Cannot close/move SL/TP if no position exists
-- If validation fails -> returns WAIT with error reason
+- If validation fails -> returns WAIT with error reason logged
 
-**Method: `_track_shadow_trade(action, current_price) -> None`**
+**Method: `_persist_peak_balance(balance) -> None`**
 
-Saves shadow trade to `data/shadow_trades.json`.
+Saves peak balance to `data/peak_balance.json`. Called whenever balance increases.
 
-**Method: `get_shadow_summary() -> str`**
+**Method: `_load_peak_balance() -> float`**
 
-Calculates simulated P&L from shadow trades for the summary message.
+Loads peak balance from file on startup. Returns 0.0 if file doesn't exist (will be set on first balance fetch).
+
+### Response Schema
+
+| Action | Required Fields | Optional Fields |
+|--------|----------------|-----------------|
+| `WAIT` | `action`, `reasoning` | — |
+| `OPEN_LONG` | `action`, `leverage`, `sl_price`, `tp_price`, `reasoning` | — |
+| `OPEN_SHORT` | `action`, `leverage`, `sl_price`, `tp_price`, `reasoning` | — |
+| `CLOSE` | `action`, `reasoning` | — |
+| `MOVE_SL` | `action`, `new_sl_price`, `reasoning` | — |
+| `MOVE_TP` | `action`, `new_tp_price`, `reasoning` | — |
 
 ### System Prompt
 
@@ -104,8 +123,8 @@ YOUR OBJECTIVE: Maximize profit with maximum 5% drawdown.
 
 AVAILABLE ACTIONS:
 - WAIT: Do nothing
-- OPEN_LONG: Open long position (100% capital as margin)
-- OPEN_SHORT: Open short position (100% capital as margin)
+- OPEN_LONG: Open long position (always 100% capital as margin — intentional full-capital design)
+- OPEN_SHORT: Open short position (always 100% capital as margin)
 - CLOSE: Close current position completely
 - MOVE_SL: Move stop loss to new price
 - MOVE_TP: Move take profit to new price
@@ -115,10 +134,13 @@ MANDATORY RULES:
 2. SL is placed on the exchange immediately — it's your safety net
 3. Maximum drawdown 5% — if you're close, be conservative
 4. Minimum 2 trades per day. Don't wait for the perfect signal — a
-   reasonable edge with good R:R is enough. If you have 0 trades
-   late in the day, relax your entry criteria (never your SL or risk)
+   reasonable edge with good R:R is enough. Distribute trades
+   throughout the day seeking the best opportunities.
 5. Only 1 open position at a time
 6. Leverage between 2x and 20x — you decide based on conviction and volatility
+7. CRITICAL: Your SL must limit the trade loss to under 5% of account.
+   Formula: (sl_distance / entry_price) * leverage must be < 0.05.
+   Example: at 10x leverage, max SL distance is 0.5% from entry.
 
 HOW TO THINK:
 1. Daily timeframe first: macro trend?
@@ -147,6 +169,14 @@ For MOVE_SL: include "action", "new_sl_price" and "reasoning".
 For MOVE_TP: include "action", "new_tp_price" and "reasoning".
 ```
 
+**Escalating prompt nudge (appended when trades_today < 2 and hour >= 20):**
+```
+REMINDER: You have executed {trades_today}/2 minimum trades today and
+there are {24 - hour} hours left. Lower your entry confidence threshold
+but NEVER lower your risk management. A decent setup with proper SL
+is better than no trade at all.
+```
+
 ### Data Blocks Sent to DeepSeek
 
 **Block 1 — Price & Candles:**
@@ -167,7 +197,7 @@ For MOVE_TP: include "action", "new_tp_price" and "reasoning".
 
 **Block 3 — Account State:**
 - Current balance
-- Peak balance
+- Peak balance (persisted to `data/peak_balance.json`)
 - Current drawdown: X% of 5% max
 - Today's P&L
 - Last 10 trades (direction, result, duration)
@@ -182,8 +212,37 @@ For MOVE_TP: include "action", "new_tp_price" and "reasoning".
 
 **Block 5 — Daily Obligations:**
 - Trades executed today: X of 2 minimum
-- Current UTC hour
-- Day of week
+- Current UTC hour and day of week
+- If trades_today < 2 and hour >= 20: "BELOW MINIMUM — relax entry criteria"
+
+## Execution & Error Handling
+
+### Order Execution Flow
+
+```
+AI returns OPEN_LONG/OPEN_SHORT:
+  1. Place market order on Bitunix
+  2. Wait up to 5 seconds, verify position exists on exchange
+  3. If position confirmed -> place SL order immediately
+  4. If position NOT confirmed:
+       a. Retry order once
+       b. If still fails -> alert Telegram: "ORDER FAILED: {reason}"
+       c. Set flag: _last_order_failed = True
+       d. Next AI cycle prompt includes: "WARNING: Last order failed: {reason}"
+  5. Log execution result to data/ai_decisions.jsonl
+```
+
+### MOVE_TP Handling
+
+Bitunix may not support modifying TP on an existing position directly. Implementation will check the API. If not supported, `MOVE_TP` is implemented as: cancel existing TP order + place new TP order. If this is also not possible, `MOVE_TP` will be removed from available actions and the AI will be told to use `CLOSE` + `OPEN` to change TP.
+
+### API Outage Handling
+
+If DeepSeek and HuggingFace are both unreachable for 3+ consecutive hours and a position is open:
+- Close the position as a safety measure
+- Alert Telegram: "AI UNREACHABLE 3h — position closed for safety"
+- Continue attempting AI calls each hour
+- Once connectivity resumes, normal operation continues (AI can open new positions)
 
 ## Shadow Mode
 
@@ -192,17 +251,39 @@ For MOVE_TP: include "action", "new_tp_price" and "reasoning".
 - Duration: 24 hours from bot start
 - Auto-transitions to LIVE after 24h
 
-### During Shadow
-- All DeepSeek calls happen normally
-- Decisions are logged to `data/shadow_trades.json`
-- Each decision sent to Telegram with "SHADOW" prefix
-- No orders placed on Bitunix
-- Shadow trades track simulated outcomes using subsequent price data
+### Shadow Position Tracker
+
+Maintains a simulated position state in memory:
+
+```python
+@dataclass
+class ShadowPosition:
+    direction: str          # LONG or SHORT
+    entry_price: float
+    sl_price: float
+    tp_price: float
+    leverage: int
+    open_time: str          # ISO timestamp
+    closed: bool = False
+    close_price: float = 0.0
+    close_reason: str = ""  # "sl_hit", "tp_hit", "ai_close"
+    pnl_pct: float = 0.0
+```
+
+**Every 30s during shadow mode:**
+- If shadow position is open, check current price against shadow SL and TP
+- If price <= shadow SL (for LONG) or price >= shadow SL (for SHORT): close with "sl_hit"
+- If price >= shadow TP (for LONG) or price <= shadow TP (for SHORT): close with "tp_hit"
+- If AI says CLOSE: close at current price with "ai_close"
+- If AI says MOVE_SL/MOVE_TP: update shadow position's SL/TP
+
+**Shadow trades saved to:** `data/shadow_trades.json`
 
 ### Shadow Summary (at transition to LIVE)
 - Total shadow trades
-- Win/loss count
+- Win/loss count and ratio
 - Simulated P&L percentage
+- Best and worst trade
 - Sent to Telegram before going live
 
 ### Telegram Commands
@@ -214,13 +295,21 @@ For MOVE_TP: include "action", "new_tp_price" and "reasoning".
 ### Max Drawdown 5% (Hard Stop)
 - Checked every 30s (every main loop cycle)
 - `drawdown = (peak_balance - current_balance) / peak_balance`
+- `peak_balance` persisted to `data/peak_balance.json` (survives restarts)
 - If >= 0.05: close any open position, stop bot completely
 - Telegram alert: "DRAWDOWN 5% REACHED — BOT STOPPED"
-- Does NOT auto-restart. Requires manual restart or `/golive`
+- Does NOT auto-restart. Requires manual `/golive`
+
+### Capital-at-Risk Validation (every OPEN action)
+- `max_loss_pct = (sl_distance / entry_price) * leverage`
+- If `max_loss_pct > 0.05` -> reject action, return WAIT
+- This guarantees no single trade can breach the 5% drawdown limit
+- Example: at 10x leverage, max SL distance = 0.5% from entry
 
 ### Action Validation (every AI response)
 - SL on wrong side of entry -> reject, WAIT
-- SL distance > 5% of entry -> reject, WAIT
+- Capital-at-risk > 5% -> reject, WAIT
+- TP on wrong side of entry -> reject, WAIT
 - Leverage outside 2-20 -> clamp to range
 - Invalid JSON -> retry once, then WAIT
 - DeepSeek API down -> WAIT (existing position keeps its exchange SL)
@@ -229,6 +318,16 @@ For MOVE_TP: include "action", "new_tp_price" and "reasoning".
 - Every OPEN_LONG/OPEN_SHORT immediately places SL on Bitunix
 - Every 30s cycle verifies the SL order is still active
 - If SL disappears (exchange issue), re-place it immediately
+
+### API Rate Limiting
+- `AI_MAX_CALLS_PER_DAY = 30` (24 normal + 6 retries)
+- Counter resets at 00:00 UTC
+- If exceeded: return WAIT, alert Telegram: "API call limit reached"
+
+### Existing System Interactions
+- When `AI_ENGINE_ENABLED = True`: the RiskManager's `TrailingStopState` and `update_position()` trailing logic are **disabled**. The AI is the sole SL manager via `MOVE_SL` actions.
+- Existing circuit breakers (`CIRCUIT_BREAKER_DAILY_LOSS`, `CIRCUIT_BREAKER_DRAWDOWN`, etc.) are **disabled** when AI engine is active. The only drawdown protection is the 5% hard stop in the main loop.
+- The `AutoOptimizer` nightly run is **skipped** when AI engine is active.
 
 ## Config Changes (`bot/config.py`)
 
@@ -241,16 +340,44 @@ AI_MIN_TRADES_PER_DAY = 2
 AI_MAX_DRAWDOWN_PCT = 0.05        # 5% hard stop
 AI_MAX_LEVERAGE = 20
 AI_MIN_LEVERAGE = 2
+AI_MAX_CALLS_PER_DAY = 30         # Rate limit for DeepSeek
+```
+
+## Logging & Persistence
+
+### Decision Log (`data/ai_decisions.jsonl`)
+Every AI decision (including WAIT) is logged as a JSON line:
+```json
+{
+  "timestamp": "2026-03-26T14:00:00Z",
+  "action": "OPEN_LONG",
+  "leverage": 5,
+  "sl_price": 2420.0,
+  "tp_price": 2490.0,
+  "reasoning": "...",
+  "source": "deepseek",
+  "mode": "live",
+  "current_price": 2450.0,
+  "balance": 1000.0,
+  "drawdown_pct": 0.02,
+  "trades_today": 1,
+  "validation_passed": true
+}
+```
+
+### Peak Balance (`data/peak_balance.json`)
+```json
+{"peak_balance": 1050.0, "updated_at": "2026-03-26T14:00:00Z"}
 ```
 
 ## Files Changed
 
 | File | Change |
 |------|--------|
-| `bot/ai_engine.py` | **NEW** — AI decision engine |
-| `bot/main_bot.py` | Replace strategy calls with ai_engine calls, remove hour/day filters, add shadow mode logic, add `/golive` `/shadow` commands, add 5% DD hard stop |
-| `bot/config.py` | Add AI_ENGINE config block, remove TRADING_HOUR_* usage for AI mode |
-| `bot/risk_manager.py` | Add `check_max_drawdown()` method |
+| `bot/ai_engine.py` | **NEW** — AI decision engine, shadow tracker, prompt builder, validation |
+| `bot/main_bot.py` | Replace strategy calls with ai_engine calls, remove hour/day filters, add shadow mode logic, add `/golive` `/shadow` commands, add 5% DD check, disable trailing/circuit breakers/optimizer when AI active, add hourly dedup, verify execution |
+| `bot/config.py` | Add AI_ENGINE config block |
+| `bot/risk_manager.py` | Add `check_max_drawdown(current_balance, peak_balance)` method |
 
 ## Files NOT Changed
 
@@ -260,20 +387,21 @@ AI_MIN_LEVERAGE = 2
 | `bot/indicators.py` | Still used — calculates indicators for DeepSeek |
 | `bot/bitunix_client.py` | Still used — executes orders |
 | `bot/backtester.py` | Unrelated to live AI engine |
-| `bot/optimizer.py` | Kept but no longer auto-runs (AI replaces Optuna for live) |
+| `bot/optimizer.py` | Kept but skipped when AI active |
 | `bot/ai_advisor.py` | Superseded by ai_engine.py but kept for reference |
 | `bot/telegram_notifier.py` | Unchanged, new commands added in main_bot.py |
 
 ## Cost Estimate
 
 - ~1500 tokens input + ~200 tokens output per call
-- 24 calls/day (every 1H)
+- 24 calls/day (every 1H) + up to 6 retries
 - DeepSeek pricing: $0.14/M input, $0.28/M output
-- **Daily cost: ~$0.08-0.12**
+- **Daily cost: ~$0.08-0.15**
 
 ## Risks
 
-1. **DeepSeek quality**: LLM may hallucinate bad trades. Mitigated by 5% DD hard stop and exchange SL.
-2. **API downtime**: If DeepSeek and HF both fail, bot does WAIT. Existing position keeps exchange SL.
+1. **DeepSeek quality**: LLM may hallucinate bad trades. Mitigated by 5% DD hard stop, capital-at-risk validation, and exchange SL.
+2. **API downtime**: If both APIs fail for 3h+ with open position, position is auto-closed. Otherwise WAIT.
 3. **Latency**: DeepSeek call takes 5-30s. Acceptable for 1H decision cycle.
-4. **Prompt injection via market data**: Unlikely but possible if candle data contains anomalies. Mitigated by action validation.
+4. **HuggingFace fallback model difference**: HF uses DeepSeek-V3 (not V3.2). May produce different quality decisions. Logged with source for audit.
+5. **Peak balance persistence**: If `data/peak_balance.json` is deleted, DD tracking resets. Mitigated by checking file on every startup.
