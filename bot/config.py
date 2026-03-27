@@ -1,13 +1,13 @@
 """
-Configuration module for the Bitunix Quantitative Trading Bot V3.
-Full-Capital Precision Swing System.
+Configuration module for the Bitunix Quantitative Trading Bot V4.
+Full-Capital Precision Swing System with EMA Trailing.
 
 Key features:
-  - Full capital sizing (100% margin, leverage controls risk)
-  - SL determines actual loss per trade (~5-7% with 3x lev)
-  - Optimized SL/TP ratio for max compound growth
+  - Full capital sizing (100% margin, dynamic leverage 3-20x)
+  - SL 1.5 ATR, TP1 1.0 ATR (close 50%), TP2 5.0 ATR (trailing)
+  - EMA15 trailing exit on 15M for post-TP1 remainder
+  - Trading hours: 06-14 UTC (backtested +62%, PF 1.35)
   - Circuit breakers for drawdown protection
-  - WR 72%+ with 14%+ weekly returns backtested
 """
 import os
 from dotenv import load_dotenv
@@ -83,26 +83,34 @@ RSI_LOWER_FILTER = 32   # Don't short if RSI < this
 ATR_PERIOD = 14
 
 # ═══════════════════════════════════════════════
-# SL/TP SYSTEM (V3 — Optimized for compound growth)
+# SL/TP SYSTEM (V4 — TP1 fast + 30M EMA trailing)
 # ═══════════════════════════════════════════════
-# SL: 2.5 ATR — sweet spot between WR and loss size
-ATR_SL_MULTIPLIER = 2.5       # Balanced: 72%+ WR with ~5% avg loss at 3x lev
+# SL: 1.5 ATR — tighter, reduces max loss per trade
+ATR_SL_MULTIPLIER = 1.5       # Max loss ~4.5% at 3x lev (was 7.5% at 2.5 ATR)
 
-# TP1: 1.3 ATR — optimal for compound growth (high hit rate + decent R:R)
-ATR_TP1_MULTIPLIER = 1.3      # Best compound growth tested: 14%+ weekly
-TP1_CLOSE_PCT = 1.0            # Close 100% at TP1 (clean exits, fewer commissions)
+# TP1: 1.0 ATR — quick 50% close, high hit rate, then breakeven
+ATR_TP1_MULTIPLIER = 1.0      # First target: close 50% fast, then trail free
+TP1_CLOSE_PCT = 0.5            # Close 50% at TP1, trail the rest
 
-# TP2: Disabled (TP1 closes everything)
-ATR_TP2_MULTIPLIER = 99.0     # Never hit (TP1 closes 100%)
-TP2_CLOSE_PCT = 0.0            # Nothing left for TP2
+# TP2: 5.0 ATR — safety net if 30M EMA exit doesn't trigger
+ATR_TP2_MULTIPLIER = 5.0      # Far target for remaining 50%
+TP2_CLOSE_PCT = 0.5            # Close remaining 50% at TP2 (fallback)
 
-# After TP1: N/A (position fully closed at TP1)
-BREAKEVEN_BUFFER_ATR = 0.1     # Not used with 100% TP1
-TRAILING_AFTER_TP1 = False     # Disabled
-TRAILING_ATR_DISTANCE = 1.0    # Not used
+# After TP1: exact breakeven SL (no buffer)
+BREAKEVEN_BUFFER_ATR = 0.0     # SL = exact entry after TP1 (was 0.1 = entry + 0.25 ATR)
+TRAILING_AFTER_TP1 = True      # Enable trailing on remaining qty after TP1
+TRAILING_ATR_DISTANCE = 0.8    # Trail distance: 0.8 ATR behind best price
 
-# Legacy single-target (for backward compatibility)
-ATR_TP_MULTIPLIER = ATR_TP1_MULTIPLIER
+# Pre-TP1 trailing: activate early to protect profits
+TRAILING_ACTIVATION_ATR = 0.5  # Activate trailing after 0.5 ATR profit (was 1.0)
+TRAILING_MIN_UPDATE_SECS = 60  # Min seconds between exchange SL updates (API throttle)
+
+# EMA trailing exit: close remaining 50% when price crosses EMA on 15M
+# Backtested: EMA15 on 15M outperforms ATR trailing and 30M EMA21
+EMA_TRAILING_EXIT_PERIOD = 15  # EMA period for trailing exit (on 15M candles)
+EMA_TRAILING_EXIT_TF = "15m"   # Timeframe for trailing EMA (use entry TF for speed)
+USE_EMA_TRAILING_EXIT = True   # Enable EMA trailing exit for post-TP1 remainder
+
 
 # Bollinger Bands
 BB_PERIOD = 20
@@ -171,18 +179,15 @@ MAX_RISK_PER_TRADE = 1.0      # 100% — uses all capital as margin
 MAX_OPEN_POSITIONS = 1
 MIN_RR_RATIO = 0.3             # Lower threshold: TP1.3/SL2.5 = 0.52 R:R
 
-# Position Sizing — Fixed (no Kelly, full capital)
-USE_HALF_KELLY = False
-KELLY_LOOKBACK_TRADES = 30     # Not used (Kelly disabled)
-MIN_KELLY_FRACTION = 1.0       # Full allocation
-MAX_KELLY_FRACTION = 1.0       # Full allocation
+# Position Sizing — Full capital, no fractional Kelly
+KELLY_LOOKBACK_TRADES = 30     # History window for trade_history trimming
 
 # ═══════════════════════════════════════════════
 # CIRCUIT BREAKERS (V3 — tuned for full-capital mode)
 # ═══════════════════════════════════════════════
-CIRCUIT_BREAKER_DAILY_LOSS = 0.20    # Pause if daily loss > 20%
-CIRCUIT_BREAKER_DRAWDOWN = 0.30      # Reduce size 50% if drawdown > 30%
-CIRCUIT_BREAKER_MAX_DD = 0.60        # Stop trading if drawdown > 60%
+CIRCUIT_BREAKER_DAILY_LOSS = 0.10    # Pause if daily loss > 10%
+CIRCUIT_BREAKER_DRAWDOWN = 0.20      # Reduce size 50% if drawdown > 20%
+CIRCUIT_BREAKER_MAX_DD = 0.40        # Stop trading if drawdown > 40%
 CIRCUIT_BREAKER_COOLDOWN_HOURS = 1   # Hours to pause after daily loss limit
 MAX_CONSECUTIVE_LOSSES = 10          # Pause after N consecutive losses
 
@@ -190,26 +195,29 @@ MAX_CONSECUTIVE_LOSSES = 10          # Pause after N consecutive losses
 MAX_HOLD_BARS_AFTER_TP1 = 48         # 48 × 15m = 12 hours max for TP2
 
 # ─────────────────────────────────────────────
-# Leverage — FIXED 3x (controls actual risk per trade)
+# Leverage — Dynamic (3x-20x based on signal confidence)
 # ─────────────────────────────────────────────
-# With SL=2.5 ATR and ATR≈0.7% → SL distance ≈ 1.75%
-# Loss per trade = 1.75% × 3x = ~5.3% (avg), max ~7.7%
-# Win per trade  = 0.91% × 3x = ~2.7% (avg)
-LEVERAGE = 3                    # Fixed 3x — optimal risk/reward balance
+LEVERAGE = 5                    # Base leverage — overridden by dynamic system
 MARGIN_MODE = "cross"
-# No dynamic leverage — fixed 3x for consistency
-LEVERAGE_LOW_VOL = 3
-LEVERAGE_MID_VOL = 3
-LEVERAGE_HIGH_VOL = 3
+# Dynamic leverage tiers based on signal confidence score
+# Higher signal score = more indicators confirmed = higher confidence = more leverage
+LEVERAGE_LOW_CONFIDENCE = 3     # Score 7-8: weak signal, conservative
+LEVERAGE_MID_CONFIDENCE = 7     # Score 8-10: decent confluence
+LEVERAGE_HIGH_CONFIDENCE = 12   # Score 10-12: strong multi-TF alignment
+LEVERAGE_MAX_CONFIDENCE = 20    # Score 12+: exceptional, everything aligns
+# Volatility adjustments — reduce leverage in high vol, increase in low vol
+LEVERAGE_LOW_VOL = 10           # ATR < 2%: calm market, can push leverage
+LEVERAGE_MID_VOL = 7            # ATR 2-4%: normal vol
+LEVERAGE_HIGH_VOL = 3           # ATR > 4%: violent moves, reduce leverage
 
 # ─────────────────────────────────────────────
-# Day-of-Week Filter (EthTop1: skip Mondays)
+# Trading Hours (UTC) — freeze outside this window
 # ─────────────────────────────────────────────
-# Days to skip opening new trades (0=Mon, 1=Tue, ..., 6=Sun)
-SKIP_DAYS = []  # Optimizer decides — opera todos los días
-
-# Hours (UTC) to skip opening new trades — optimizer can tune for volatility
-SKIP_HOURS = []  # e.g., [0,1,2,3] to skip low-vol midnight hours
+# Backtested: 06-14 UTC = +62.2%, PF 1.35, WR 68.6%
+# Covers late Asia + full Europe pre-US. US open (14+) is toxic.
+TRADING_HOUR_START = 6         # UTC hour to start accepting new trades
+TRADING_HOUR_END = 14          # UTC hour to stop accepting new trades (frozen)
+USE_TRADING_HOURS = True       # Enable trading hours filter
 
 # ─────────────────────────────────────────────
 # Bot Execution
@@ -221,12 +229,24 @@ RETRY_DELAY = 2
 STATUS_REPORT_INTERVAL_HOURS = 4  # Send status report every 4 hours
 
 # ─────────────────────────────────────────────
+# AI Engine — DeepSeek Full Control
+# ─────────────────────────────────────────────
+AI_ENGINE_ENABLED = True           # Master switch: True = AI decides, False = classic strategy
+AI_SHADOW_MODE = True              # Start in shadow mode (no real trades)
+AI_SHADOW_DURATION_HOURS = 24      # Hours before auto-switching to live
+AI_MIN_TRADES_PER_DAY = 2          # Prompt pressure: minimum daily trades
+AI_MAX_DRAWDOWN_PCT = 0.05         # 5% hard stop — bot shuts down
+AI_MAX_LEVERAGE = 20               # Max leverage AI can request
+AI_MIN_LEVERAGE = 2                # Min leverage
+AI_MAX_CALLS_PER_DAY = 30          # API rate limit (24 normal + 6 retries)
+
+# ─────────────────────────────────────────────
 # Backtest
 # ─────────────────────────────────────────────
 BACKTEST_INITIAL_CAPITAL = 100.0
 BACKTEST_DAYS = 90
-BACKTEST_COMMISSION = 0.0002   # 0.02% per side (maker fee — use limit orders)
-BACKTEST_SLIPPAGE = 0.0002     # 0.02% slippage
+BACKTEST_COMMISSION = 0.0005   # 0.05% per side (taker fee — realistic for market orders)
+BACKTEST_SLIPPAGE = 0.0003     # 0.03% slippage
 
 # ─────────────────────────────────────────────
 # Logging
@@ -259,14 +279,14 @@ def clear_param_overrides():
 def get_all_optimizable():
     """Return dict of current effective values for all optimizable params."""
     names = [
-        "ATR_SL_MULTIPLIER", "ATR_TP1_MULTIPLIER", "LEVERAGE", "MIN_RR_RATIO",
-        "MIN_SIGNAL_SCORE",
+        "ATR_SL_MULTIPLIER", "ATR_TP1_MULTIPLIER", "ATR_TP2_MULTIPLIER",
+        "TP1_CLOSE_PCT", "TRAILING_ACTIVATION_ATR", "TRAILING_ATR_DISTANCE",
+        "LEVERAGE", "MIN_RR_RATIO", "MIN_SIGNAL_SCORE",
         "WEIGHT_EMA_ALIGNMENT", "WEIGHT_ADX", "WEIGHT_EMA_SLOPE", "WEIGHT_PRICE_VS_EMA",
         "WEIGHT_MACD_POSITIVE", "WEIGHT_MACD_INCREASING", "WEIGHT_RSI", "WEIGHT_RSI_EXTREME",
         "WEIGHT_BOLLINGER", "WEIGHT_RSI_DIVERGENCE", "WEIGHT_BOS",
         "WEIGHT_STOCHRSI_BOUNCE", "WEIGHT_STOCHRSI_CROSS", "WEIGHT_STOCHRSI_TURN",
         "WEIGHT_EMA_PULLBACK", "WEIGHT_VWAP", "WEIGHT_EMA_CROSS", "WEIGHT_MACD_15M",
         "WEIGHT_ORDER_BLOCKS", "WEIGHT_MOMENTUM", "WEIGHT_VOLUME",
-        "SKIP_HOURS",
     ]
     return {n: get_param(n) for n in names}

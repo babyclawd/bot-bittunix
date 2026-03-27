@@ -25,7 +25,7 @@ from bot.config import (
     TIMEFRAMES, INTERVAL_MAP, KLINE_LIMIT,
     LOOP_INTERVAL_SECONDS, PAPER_TRADING,
     LOG_LEVEL, LOG_DIR,
-    TP1_CLOSE_PCT, SKIP_DAYS, SKIP_HOURS,
+    TP1_CLOSE_PCT,
     STATUS_REPORT_INTERVAL_HOURS,
     ATR_SL_MULTIPLIER, ATR_TP1_MULTIPLIER,
     IS_COIN_M, get_param,
@@ -50,8 +50,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("MainBot")
 
-DAY_NAMES = {0: "Monday", 1: "Tuesday", 2: "Wednesday", 3: "Thursday",
-             4: "Friday", 5: "Saturday", 6: "Sunday"}
+
 
 
 class TradingBot:
@@ -70,7 +69,6 @@ class TradingBot:
         self.account_balance: float = 0.0
         self.initial_balance: float = 0.0
         self.current_day: Optional[str] = None
-        self.day_skip_notified: bool = False
 
         # Daily tracking
         self.pnl_today: float = 0.0
@@ -89,7 +87,10 @@ class TradingBot:
         # Consecutive failure tracking — cooldown after 3 failures
         self._consecutive_failures: int = 0
         self._failure_cooldown_until: float = 0
-        self._skip_day_sleep: bool = False
+
+        # Inter-trade cooldown — prevent rapid open/close cycling (burns fees)
+        self._last_trade_closed_at: float = 0
+        self._min_trade_interval: int = 120  # 2 minutes between trades
 
         # Auto-optimizer
         self.optimizer = AutoOptimizer(bot_instance=self) if HAS_OPTUNA else None
@@ -100,6 +101,15 @@ class TradingBot:
         self.last_ai_advisor_date: Optional[str] = None
         self._ai_advisor_thread: Optional[threading.Thread] = None
 
+        # AI Engine (replaces strategy when enabled)
+        from bot.config import AI_ENGINE_ENABLED, AI_SHADOW_MODE
+        self.ai_engine = None
+        if AI_ENGINE_ENABLED:
+            from bot.ai_engine import AIEngine
+            self.ai_engine = AIEngine()
+            self.ai_engine.shadow_mode = AI_SHADOW_MODE
+            logger.info(f"AI Engine initialized (shadow={AI_SHADOW_MODE})")
+
         # Wire up Telegram commands
         self.telegram.on_stop = self._cmd_stop
         self.telegram.on_pause = self._cmd_pause
@@ -109,6 +119,8 @@ class TradingBot:
         self.telegram.on_regime = self._cmd_regime
         self.telegram.on_ai = self._cmd_ai
         self.telegram.on_config = self._cmd_config
+        self.telegram.on_golive = self._cmd_golive
+        self.telegram.on_shadow = self._cmd_shadow
 
     # ── Telegram Command Handlers ─────────────────────────
 
@@ -247,10 +259,20 @@ class TradingBot:
 
             side = "BUY" if signal.direction == Signal.LONG else "SELL"
 
-            # Set leverage
+            # Dynamic leverage: signal confidence + volatility, capped by AI/Optuna daily strategy
+            # Flow: DeepSeek sets daily ceiling → dynamic system adjusts per-trade within that ceiling
+            atr_pct = (signal.atr / signal.entry_price) if signal.entry_price > 0 else 0.03
+            dynamic_lev = self.risk_manager.get_dynamic_leverage(
+                atr_pct=atr_pct,
+                signal_score=signal.score,
+            )
+            from bot.config import get_param
+            strategy_ceiling = get_param("LEVERAGE", LEVERAGE)  # Daily ceiling from AI/Optuna
+            final_lev = max(3, min(dynamic_lev, strategy_ceiling))
+
             try:
-                self.client.change_leverage(SYMBOL, LEVERAGE, MARGIN_COIN)
-                logger.info(f"Leverage set to {LEVERAGE}x")
+                self.client.change_leverage(SYMBOL, final_lev, MARGIN_COIN)
+                logger.info(f"Leverage set to {final_lev}x (signal={signal.score:.1f}, ATR={atr_pct:.3f})")
             except Exception as e:
                 logger.warning(f"Leverage change failed: {e}")
 
@@ -321,7 +343,15 @@ class TradingBot:
             for _retry in range(5):
                 positions = self.client.get_pending_positions(SYMBOL)
                 if positions:
-                    pos_data = positions[0] if isinstance(positions, list) else positions
+                    pos_list = positions if isinstance(positions, list) else [positions]
+                    # Filter for matching symbol and direction
+                    expected_side = "Long" if side == "BUY" else "Short"
+                    matching = [
+                        p for p in pos_list
+                        if p.get("symbol", "") == SYMBOL
+                        and p.get("side", "").lower() == expected_side.lower()
+                    ]
+                    pos_data = matching[0] if matching else pos_list[0]
                     pos_id = pos_data.get("positionId", "")
                     real_entry = float(pos_data.get("avgOpenPrice", pos_data.get("entryPrice", 0)))
                     break
@@ -340,12 +370,25 @@ class TradingBot:
                 # Real fill price may differ → adjust TP/SL to maintain correct ATR distances.
                 if real_entry and real_entry > 0:
                     atr = signal.atr
+                    tp_mult = get_param("ATR_TP1_MULTIPLIER", 1.3)
+                    sl_mult = get_param("ATR_SL_MULTIPLIER", 2.5)
                     if side == "BUY":
-                        real_tp = real_entry + (atr * ATR_TP1_MULTIPLIER)
-                        real_sl = real_entry - (atr * ATR_SL_MULTIPLIER)
+                        real_tp = real_entry + (atr * tp_mult)
+                        real_sl = real_entry - (atr * sl_mult)
                     else:
-                        real_tp = real_entry - (atr * ATR_TP1_MULTIPLIER)
-                        real_sl = real_entry + (atr * ATR_SL_MULTIPLIER)
+                        real_tp = real_entry - (atr * tp_mult)
+                        real_sl = real_entry + (atr * sl_mult)
+
+                    # Enforce same R:R minimum as initial order
+                    ref_tp_dist = abs(real_tp - real_entry)
+                    ref_sl_dist = abs(real_sl - real_entry)
+                    if ref_sl_dist > 0 and ref_tp_dist / ref_sl_dist < 0.8:
+                        ref_tp_dist = ref_sl_dist * 0.8
+                        if side == "SELL":
+                            real_tp = real_entry - ref_tp_dist
+                        else:
+                            real_tp = real_entry + ref_tp_dist
+                        logger.info(f"Refinement R:R enforced to 0.8:1: TP={real_tp:.2f}")
 
                     new_tp_str = f"{real_tp:.2f}"
                     new_sl_str = f"{real_sl:.2f}"
@@ -385,16 +428,25 @@ class TradingBot:
             tp_for_track = float(tp_str)
             sl_for_track = float(sl_str)
 
+            # Calculate real TP2 for trailing system
+            from bot.config import get_param, ATR_TP2_MULTIPLIER
+            tp2_mult = get_param("ATR_TP2_MULTIPLIER", ATR_TP2_MULTIPLIER)
+            if side == "BUY":
+                tp2_for_track = entry_for_track + (signal.atr * tp2_mult)
+            else:
+                tp2_for_track = entry_for_track - (signal.atr * tp2_mult)
+
             self.risk_manager.init_trailing_stop(
                 track_id, entry_for_track, sl_for_track,
-                tp_for_track, tp_for_track,  # TP2 = TP1 (single target)
+                tp_for_track, tp2_for_track,
                 side, signal.atr, sizing.quantity
             )
 
             self.telegram.notify_signal(signal, SYMBOL)
             self.telegram.notify_order_executed(
                 side, SYMBOL, sizing.quantity, entry_for_track,
-                sl_for_track, tp_for_track, sizing.margin_required
+                sl_for_track, tp_for_track, sizing.margin_required,
+                leverage=final_lev, signal_score=signal.score, max_score=signal.max_score,
             )
             return True
 
@@ -441,6 +493,110 @@ class TradingBot:
 
         self.current_position = None
         self._tpsl_confirmed_position_id = None  # Reset for next position
+
+    def _execute_ai_decision(self, decision: dict, position: dict):
+        """Execute an AI engine decision on Bitunix."""
+        action = decision.get("action", "WAIT").upper()
+
+        if action == "WAIT":
+            logger.info(f"AI: WAIT — {decision.get('reasoning', '')}")
+            return
+
+        if action in ("OPEN_LONG", "OPEN_SHORT"):
+            direction = "BUY" if action == "OPEN_LONG" else "SELL"
+            leverage = decision.get("leverage", 5)
+            sl_price = decision.get("sl_price", 0)
+            tp_price = decision.get("tp_price", 0)
+
+            # Set leverage on exchange
+            try:
+                self.client.change_leverage(SYMBOL, leverage, MARGIN_COIN)
+            except Exception as e:
+                logger.error(f"Failed to set leverage {leverage}x: {e}")
+
+            # Calculate qty: 100% of balance as margin
+            self.update_balance()
+            margin = self.account_balance * 0.99
+            current_price = float(decision.get("_current_price", 0)) or float(
+                self.client.get_ticker(SYMBOL).get("last", 0)
+            )
+            from bot.config import QTY_DECIMALS
+            qty = round((margin * leverage) / current_price, QTY_DECIMALS)
+
+            try:
+                result = self.client.place_order(
+                    symbol=SYMBOL, side=direction, qty=str(qty),
+                    order_type="MARKET", trade_side="OPEN",
+                    tp_price=f"{tp_price:.2f}", sl_price=f"{sl_price:.2f}",
+                )
+                logger.info(f"AI: {action} — qty={qty}, lev={leverage}x")
+
+                # Verify position exists
+                time.sleep(2)
+                pos = self.check_open_positions()
+                if pos:
+                    pos_id = pos.get("positionId", "")
+                    self._tpsl_confirmed_position_id = pos_id
+                    self.ai_engine.trades_today += 1
+                    self.ai_engine._last_order_failed = False
+                    self.telegram.send(
+                        f"{'🟢' if action == 'OPEN_LONG' else '🔴'} <b>AI: {action}</b>\n"
+                        f"Price: ${current_price:,.2f} | Lev: {leverage}x\n"
+                        f"SL: ${sl_price:,.2f} | TP: ${tp_price:,.2f}\n"
+                        f"Qty: {qty}\n"
+                        f"Reason: {decision.get('reasoning', '')}"
+                    )
+                else:
+                    # Retry once
+                    logger.warning("Position not confirmed after order — retrying")
+                    time.sleep(3)
+                    pos = self.check_open_positions()
+                    if not pos:
+                        self.ai_engine._last_order_failed = True
+                        self.ai_engine._last_order_error = "Position not confirmed after 2 attempts"
+                        self.telegram.send(f"⚠️ <b>ORDER FAILED</b>: Position not confirmed after {action}")
+
+            except Exception as e:
+                logger.error(f"Failed to execute {action}: {e}")
+                self.ai_engine._last_order_failed = True
+                self.ai_engine._last_order_error = str(e)
+                self.telegram.send(f"⚠️ <b>ORDER FAILED</b>: {e}")
+
+        elif action == "CLOSE":
+            if position:
+                try:
+                    pos_side = position.get("side", "").lower()
+                    close_side = "SELL" if pos_side in ("long", "buy") else "BUY"
+                    qty = position.get("qty", position.get("positionSize", 0))
+                    from bot.config import QTY_DECIMALS
+                    qty_str = f"{float(qty):.{QTY_DECIMALS}f}"
+                    self.client.close_position(SYMBOL, close_side, qty_str)
+                    self.telegram.send(
+                        f"🔶 <b>AI: CLOSE</b>\n"
+                        f"Reason: {decision.get('reasoning', '')}"
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to close: {e}")
+
+        elif action == "MOVE_SL":
+            if position:
+                new_sl = decision.get("new_sl_price", 0)
+                pos_id = position.get("positionId", "")
+                try:
+                    self.client.place_tpsl_order(symbol=SYMBOL, position_id=pos_id, sl_price=f"{new_sl:.2f}")
+                    logger.info(f"AI: MOVE_SL to ${new_sl:.2f}")
+                except Exception as e:
+                    logger.error(f"Failed to move SL: {e}")
+
+        elif action == "MOVE_TP":
+            if position:
+                new_tp = decision.get("new_tp_price", 0)
+                pos_id = position.get("positionId", "")
+                try:
+                    self.client.place_tpsl_order(symbol=SYMBOL, position_id=pos_id, tp_price=f"{new_tp:.2f}")
+                    logger.info(f"AI: MOVE_TP to ${new_tp:.2f}")
+                except Exception as e:
+                    logger.error(f"Failed to move TP: {e}")
 
     # ── Optimization Commands ──────────────────────────────
 
@@ -508,12 +664,9 @@ class TradingBot:
 
     def _cmd_config(self):
         """Handle /config — show current active config."""
-        from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param, LEVERAGE
+        from bot.config import get_all_optimizable, get_param, LEVERAGE
         params = get_all_optimizable()
-        skip_h = list(get_param("SKIP_HOURS", SKIP_HOURS))
-        skip_str = ", ".join(f"{h}:00" for h in sorted(skip_h)) if skip_h else "ninguna"
 
-        # Check if using optimized config
         active_path = self.optimizer.active_config_path if self.optimizer else None
         source = "Optimizada" if (active_path and active_path.exists()) else "Default (EthTop1)"
 
@@ -524,9 +677,7 @@ class TradingBot:
             f"TP: {params.get('ATR_TP1_MULTIPLIER', '?')} ATR\n"
             f"Leverage: {get_param('LEVERAGE', LEVERAGE)}x\n"
             f"Min signal: {params.get('MIN_SIGNAL_SCORE', '?')}\n"
-            f"Min RR: {params.get('MIN_RR_RATIO', '?')}\n"
-            f"Skip horas UTC: [{skip_str}]\n"
-            f"Skip dias: {list(get_param('SKIP_DAYS', SKIP_DAYS))}\n\n"
+            f"Min RR: {params.get('MIN_RR_RATIO', '?')}\n\n"
             f"Top pesos:\n"
             f"  EMA align: {params.get('WEIGHT_EMA_ALIGNMENT', '?')}\n"
             f"  ADX: {params.get('WEIGHT_ADX', '?')}\n"
@@ -534,6 +685,23 @@ class TradingBot:
             f"  MACD: {params.get('WEIGHT_MACD_POSITIVE', '?')}\n"
             f"  StochRSI: {params.get('WEIGHT_STOCHRSI_BOUNCE', '?')}"
         )
+
+    def _cmd_golive(self):
+        """Handle /golive — switch AI engine to live trading mode."""
+        if self.ai_engine:
+            self.ai_engine.go_live()
+            self.paused = False
+            self.telegram.send("✅ <b>LIVE MODE</b> — AI is now trading with real money")
+        else:
+            self.telegram.send("AI Engine not enabled")
+
+    def _cmd_shadow(self):
+        """Handle /shadow — switch AI engine back to shadow mode."""
+        if self.ai_engine:
+            self.ai_engine.go_shadow()
+            self.telegram.send("👻 <b>SHADOW MODE</b> — AI decisions logged but not executed")
+        else:
+            self.telegram.send("AI Engine not enabled")
 
     def _check_ai_advisor_time(self):
         """Check if it's time for AI advisor (00:00-01:00 AM UTC window).
@@ -572,26 +740,20 @@ class TradingBot:
         try:
             from bot.ai_advisor import AIStrategyAdvisor
             from bot.indicators import apply_all_indicators
-            from bot.config import get_all_optimizable, SKIP_DAYS, SKIP_HOURS, get_param
+            from bot.config import get_all_optimizable
 
             advisor = AIStrategyAdvisor()
             if not advisor.is_available:
                 logger.warning("DeepSeek API key not configured — AI advisor skipped")
                 return
 
-            # Download fresh data for analysis
             df = self.optimizer._download_candles()
             if df is None or len(df) < 100:
                 logger.error("Not enough data for AI analysis")
                 return
 
-            # Compute regime
             regime = self.optimizer._compute_regime_fingerprint(df)
-
-            # Get current params
             current_cfg = get_all_optimizable()
-            current_cfg["SKIP_DAYS"] = list(get_param("SKIP_DAYS", SKIP_DAYS))
-            current_cfg["SKIP_HOURS"] = list(get_param("SKIP_HOURS", SKIP_HOURS))
 
             # Run analysis
             df_recent = apply_all_indicators(df.tail(100).copy(), include_smc=False)
@@ -677,9 +839,8 @@ class TradingBot:
                 self.pnl_today = 0.0
                 self.trades_today = 0
                 self.wins_today = 0
-                self.day_skip_notified = False
 
-                # Weekly reset on Monday (even though we skip trading)
+                # Weekly reset on Monday
                 if now_utc.weekday() == 0:
                     self.pnl_week = 0.0
                     self.week_start_balance = self.account_balance
@@ -687,11 +848,144 @@ class TradingBot:
             # Periodic status report
             self._maybe_send_status()
 
-            # Check if AI advisor should run (00:00 UTC)
-            self._check_ai_advisor_time()
-            # Check if nightly optimization should run (03:00 UTC)
-            self._check_optimization_time()
+            # Only run legacy AI advisor + optimizer when AI engine is NOT active
+            if not self.ai_engine:
+                self._check_ai_advisor_time()
+                self._check_optimization_time()
 
+            # ── AI ENGINE MODE ─────────────────────────────────────────────
+            if self.ai_engine:
+                self.update_balance()
+
+                # 1. Drawdown hard stop (checked every 30s)
+                from bot.config import AI_MAX_DRAWDOWN_PCT
+                if self.ai_engine.peak_balance > 0:
+                    dd = (self.ai_engine.peak_balance - self.account_balance) / self.ai_engine.peak_balance
+                    if dd >= AI_MAX_DRAWDOWN_PCT:
+                        position = self.check_open_positions()
+                        if position:
+                            pos_side = position.get("side", "").lower()
+                            close_side = "SELL" if pos_side in ("long", "buy") else "BUY"
+                            qty = position.get("qty", position.get("positionSize", 0))
+                            try:
+                                self.client.close_position(SYMBOL, close_side, f"{float(qty):.3f}")
+                            except Exception:
+                                pass
+                        self.paused = True
+                        self.telegram.send(
+                            f"🚨 <b>DRAWDOWN {dd:.1%} >= {AI_MAX_DRAWDOWN_PCT:.0%}</b>\n"
+                            f"Bot STOPPED. Use /golive to restart."
+                        )
+                        logger.critical(f"Max drawdown {dd:.1%} reached — bot stopped")
+                        return
+
+                # 2. Check open position
+                position = self.check_open_positions()
+
+                # 3. Shadow mode: check SL/TP hits on last price
+                if self.ai_engine.shadow_mode and self.ai_engine.shadow_tracker.has_position:
+                    df_price = self.fetch_candles("1h")
+                    if len(df_price) > 0:
+                        price = float(df_price["close"].iloc[-1])
+                        result = self.ai_engine.shadow_tracker.check_price(price)
+                        if result:
+                            self.telegram.send(
+                                f"👻 <b>SHADOW {result['close_reason'].upper()}</b>\n"
+                                f"P&L: {result['pnl_pct']:+.2f}%"
+                            )
+
+                # 4. API outage safety: close position if AI unreachable 3h+
+                if self.ai_engine.check_api_outage(position is not None):
+                    if position:
+                        pos_side = position.get("side", "").lower()
+                        close_side = "SELL" if pos_side in ("long", "buy") else "BUY"
+                        qty = position.get("qty", position.get("positionSize", 0))
+                        try:
+                            self.client.close_position(SYMBOL, close_side, f"{float(qty):.3f}")
+                        except Exception:
+                            pass
+                        self.telegram.send("⚠️ <b>AI UNREACHABLE 3h</b> — position closed for safety")
+
+                # 5. Check shadow expiry (24h → go live)
+                if self.ai_engine.check_shadow_expiry():
+                    summary = self.ai_engine.shadow_tracker.get_summary()
+                    self.telegram.send(
+                        f"✅ <b>SHADOW MODE COMPLETE</b>\n"
+                        f"Trades: {summary['total_trades']} | "
+                        f"Wins: {summary['wins']} | Losses: {summary['losses']}\n"
+                        f"Simulated P&L: {summary['total_pnl_pct']:+.2f}%\n\n"
+                        f"<b>LIVE MODE ACTIVATED</b> — DeepSeek is now trading with real money"
+                    )
+
+                # 6. Hourly AI decision (once per hour, first 2 minutes)
+                if self.ai_engine.should_run_now():
+                    if self.paused:
+                        logger.debug("Bot paused — skipping AI cycle")
+                        return
+
+                    df_4h = self.fetch_candles("4h")
+                    df_1h = self.fetch_candles("1h")
+                    df_1d = self.fetch_candles("1d")
+
+                    if len(df_1h) < 30 or len(df_4h) < 10:
+                        logger.warning("Not enough candle data for AI")
+                        return
+
+                    # Build position state dict for AI
+                    pos_state = None
+                    if position:
+                        entry_price = float(position.get("avgOpenPrice", position.get("entryPrice", 0)))
+                        pos_state = {
+                            "side": position.get("side", "?"),
+                            "entry_price": entry_price,
+                            "sl_price": float(position.get("slPrice", 0) or 0),
+                            "tp_price": float(position.get("tpPrice", 0) or 0),
+                            "leverage": int(position.get("leverage", 5)),
+                            "upnl": float(position.get("unrealizedPnl", 0)),
+                            "hours_open": 0,
+                            "best_price": entry_price,
+                        }
+
+                    # AI decision
+                    decision = self.ai_engine.decide(df_1d, df_4h, df_1h, pos_state, self.account_balance)
+                    action = decision.get("action", "WAIT").upper()
+
+                    if self.ai_engine.shadow_mode:
+                        # Shadow: log and simulate
+                        msg = (
+                            f"👻 <b>SHADOW: {action}</b>\n"
+                            f"Reason: {decision.get('reasoning', '')}"
+                        )
+                        if action.startswith("OPEN"):
+                            msg += (
+                                f"\nSL: ${decision.get('sl_price', 0):.2f} | "
+                                f"TP: ${decision.get('tp_price', 0):.2f} | "
+                                f"Lev: {decision.get('leverage', '?')}x"
+                            )
+                        self.telegram.send(msg)
+
+                        st = self.ai_engine.shadow_tracker
+                        price = float(df_1h["close"].iloc[-1])
+                        if action == "OPEN_LONG":
+                            st.open_position("LONG", price, decision["sl_price"], decision["tp_price"], decision["leverage"])
+                        elif action == "OPEN_SHORT":
+                            st.open_position("SHORT", price, decision["sl_price"], decision["tp_price"], decision["leverage"])
+                        elif action == "CLOSE" and st.has_position:
+                            result = st.close_position(price)
+                            self.telegram.send(f"👻 <b>SHADOW CLOSE</b>: P&L {result['pnl_pct']:+.2f}%")
+                        elif action == "MOVE_SL" and st.has_position:
+                            st.move_sl(decision.get("new_sl_price", 0))
+                        elif action == "MOVE_TP" and st.has_position:
+                            st.move_tp(decision.get("new_tp_price", 0))
+                    else:
+                        # LIVE: execute on Bitunix
+                        if action != "WAIT":
+                            decision["_current_price"] = float(df_1h["close"].iloc[-1])
+                            self._execute_ai_decision(decision, position)
+
+                return  # AI mode: skip classic strategy below
+
+            # ── CLASSIC STRATEGY MODE ─────────────────────────────────────
             # Check if bot is paused
             if self.paused:
                 logger.debug("Bot is paused — skipping cycle")
@@ -753,6 +1047,111 @@ class TradingBot:
                             f"TP: ${tp_price:,.2f} | SL: ${sl_price:,.2f}"
                         )
 
+                    # ── TRAILING STOP MANAGEMENT ──────────────────────────
+                    # Check all tracked positions for trailing updates
+                    for track_id in list(self.risk_manager.trailing_stops.keys()):
+                        action = self.risk_manager.update_position(track_id, current_price)
+
+                        if action["action"] == "update_sl":
+                            new_sl = action["new_sl"]
+                            logger.info(
+                                f"TRAILING: Moving SL to ${new_sl:,.2f} "
+                                f"(price=${current_price:,.2f}, high=${self.risk_manager.trailing_stops[track_id].highest_price:,.2f})"
+                            )
+                            try:
+                                self.client.place_tpsl_order(
+                                    symbol=SYMBOL,
+                                    position_id=track_id,
+                                    sl_price=f"{new_sl:.2f}",
+                                )
+                                logger.info(f"SL updated on exchange: ${new_sl:,.2f}")
+                            except Exception as e:
+                                logger.warning(f"Failed to update trailing SL on exchange: {e}")
+
+                        elif action["action"] == "close_partial":
+                            close_qty = action["qty"]
+                            reason = action["reason"]
+                            logger.info(f"TRAILING: Partial close {close_qty} — {reason}")
+                            try:
+                                close_side = "SELL" if pos_side.lower() in ("long", "buy") else "BUY"
+                                qty_str = f"{int(close_qty)}" if IS_COIN_M else f"{close_qty:.3f}"
+                                self.client.close_position(SYMBOL, close_side, qty_str)
+                                # Update SL on exchange for remaining qty
+                                ts = self.risk_manager.trailing_stops.get(track_id)
+                                if ts:
+                                    try:
+                                        self.client.place_tpsl_order(
+                                            symbol=SYMBOL,
+                                            position_id=track_id,
+                                            sl_price=f"{ts.current_stop:.2f}",
+                                        )
+                                    except Exception:
+                                        pass
+                                self.telegram.send(
+                                    f"✅ <b>{reason}</b> — cerrado {close_qty:.3f} a ${current_price:,.2f}\n"
+                                    f"Remaining: trailing stop activo"
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to close partial position: {e}")
+
+                        elif action["action"] == "close_all":
+                            close_qty = action["qty"]
+                            reason = action["reason"]
+                            logger.info(f"TRAILING: Close all {close_qty} — {reason}")
+                            try:
+                                close_side = "SELL" if pos_side.lower() in ("long", "buy") else "BUY"
+                                qty_str = f"{close_qty:.3f}"
+                                self.client.close_position(SYMBOL, close_side, qty_str)
+                                self.telegram.send(
+                                    f"🔴 <b>{reason}</b> — cerrado {close_qty:.3f} a ${current_price:,.2f}"
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to close_all: {e}")
+
+                        # ── EMA TRAILING EXIT: close remaining 50% on EMA reversal ──
+                        # Uses 15M EMA15 (backtested: +62% in 06-14 UTC window)
+                        ts = self.risk_manager.trailing_stops.get(track_id)
+                        if (ts and ts.tp1_hit and not ts.ema_exit_triggered
+                                and get_param("USE_EMA_TRAILING_EXIT", True)):
+                            try:
+                                exit_tf = get_param("EMA_TRAILING_EXIT_TF", "15m")
+                                df_exit = self.fetch_candles(exit_tf)
+                                if len(df_exit) >= 20:
+                                    ema_period = int(get_param("EMA_TRAILING_EXIT_PERIOD", 15))
+                                    ema = df_exit["close"].ewm(span=ema_period, adjust=False).mean()
+                                    last_close = df_exit["close"].iloc[-1]
+                                    prev_close = df_exit["close"].iloc[-2]
+                                    last_ema = ema.iloc[-1]
+                                    prev_ema = ema.iloc[-2]
+
+                                    is_long = pos_side.lower() in ("long", "buy")
+                                    ema_cross = (
+                                        (is_long and prev_close >= prev_ema and last_close < last_ema) or
+                                        (not is_long and prev_close <= prev_ema and last_close > last_ema)
+                                    )
+                                    if ema_cross:
+                                        ts.ema_exit_triggered = True
+                                        close_side = "SELL" if is_long else "BUY"
+                                        qty_str = (
+                                            f"{int(ts.remaining_qty)}" if IS_COIN_M
+                                            else f"{ts.remaining_qty:.3f}"
+                                        )
+                                        self.client.close_position(SYMBOL, close_side, qty_str)
+                                        direction_arrow = "\\u2193" if is_long else "\\u2191"
+                                        self.telegram.send(
+                                            f"\\U0001F4CA <b>EMA{ema_period} EXIT ({exit_tf})</b>\n"
+                                            f"Trailing 50% cerrado a ${current_price:,.2f}\n"
+                                            f"EMA{ema_period}: ${last_ema:,.2f} | Cruce {direction_arrow}"
+                                        )
+                                        logger.info(
+                                            f"EMA{ema_period} exit ({exit_tf}): closed {ts.remaining_qty} "
+                                            f"at ${current_price:,.2f} (EMA={last_ema:.2f})"
+                                        )
+                            except Exception as e:
+                                logger.error(f"EMA trailing exit check failed: {e}")
+                                if ts:
+                                    ts.ema_exit_triggered = False  # Reset to retry next cycle
+
                     # Send Telegram monitor every status interval (reuse the 4h timer)
                     now = time.time()
                     interval = STATUS_REPORT_INTERVAL_HOURS * 3600
@@ -767,34 +1166,33 @@ class TradingBot:
                             tp_price=tp_price,
                             sl_price=sl_price,
                             qty=qty,
-                            leverage=LEVERAGE,
+                            leverage=get_param("LEVERAGE", LEVERAGE),
                         )
                 return
 
             # If we had a position before but now it's gone → closed by exchange TP/SL
             if had_position:
                 self.manage_position(0)
+                self._last_trade_closed_at = time.time()
                 return  # Don't open new trade same cycle — wait for next
 
-            # Day-of-week filter: skip opening NEW trades on configured days
-            active_skip_days = get_param("SKIP_DAYS", SKIP_DAYS)
-            current_weekday = now_utc.weekday()
-            if current_weekday in active_skip_days:
-                if not self.day_skip_notified:
-                    day_name = DAY_NAMES.get(current_weekday, str(current_weekday))
-                    logger.info(f"Skip day: {day_name} — no new trades")
-                    self.telegram.notify_day_skip(day_name)
-                    self.day_skip_notified = True
-                # Sleep longer on skip days without position (save API calls)
-                self._skip_day_sleep = True
+            # Anti-cycling cooldown: wait at least 2 min between trades
+            since_last = time.time() - self._last_trade_closed_at
+            if self._last_trade_closed_at > 0 and since_last < self._min_trade_interval:
+                remaining = int(self._min_trade_interval - since_last)
+                logger.info(f"Trade cooldown: {remaining}s remaining (anti-cycling)")
                 return
 
-            # Hour filter (UTC): skip low-volatility hours per optimizer
-            active_skip_hours = get_param("SKIP_HOURS", SKIP_HOURS)
-            current_hour_utc = now_utc.hour
-            if current_hour_utc in active_skip_hours:
-                logger.debug(f"Skip hour: {current_hour_utc}:00 UTC — no new trades")
-                return
+            # Trading hours filter: only open new trades during active window
+            from bot.config import USE_TRADING_HOURS, TRADING_HOUR_START, TRADING_HOUR_END
+            if USE_TRADING_HOURS:
+                utc_hour = datetime.now(timezone.utc).hour
+                if not (TRADING_HOUR_START <= utc_hour < TRADING_HOUR_END):
+                    logger.debug(
+                        f"Outside trading hours ({TRADING_HOUR_START:02d}-{TRADING_HOUR_END:02d} UTC), "
+                        f"current={utc_hour:02d} UTC — frozen"
+                    )
+                    return
 
             # Fetch candle data for signal generation
             df_4h = self.fetch_candles(TIMEFRAMES["trend"])
@@ -817,6 +1215,16 @@ class TradingBot:
             )
 
             if signal.is_valid:
+                # Slippage buffer: skip if price moved >0.3% since signal was generated
+                if signal.entry_price > 0:
+                    price_drift = abs(current_price - signal.entry_price) / signal.entry_price
+                    if price_drift > 0.003:
+                        logger.warning(
+                            f"Signal skipped: price drifted {price_drift:.2%} since signal "
+                            f"(entry={signal.entry_price:.2f} vs now={current_price:.2f})"
+                        )
+                        return
+
                 # Validate TP vs current price (avoid error 30026)
                 if signal.direction == Signal.LONG and signal.take_profit <= current_price:
                     logger.warning(
@@ -868,21 +1276,14 @@ class TradingBot:
         logger.info(f"  Margin: {MARGIN_COIN}")
         logger.info(f"  Leverage: {LEVERAGE}x")
         logger.info(f"  Mode: {'PAPER' if PAPER_TRADING else 'LIVE'}")
-        active_skip_hours = get_param("SKIP_HOURS", SKIP_HOURS)
-        skip_h_str = ", ".join(f"{h}:00" for h in sorted(active_skip_hours)) if active_skip_hours else "ninguna"
-        logger.info(f"  Skip hours UTC: [{skip_h_str}]")
         logger.info("=" * 50)
 
-        # Start Telegram command polling
         self.telegram.start_polling()
 
-        # Get initial balance
         self.update_balance()
         self.initial_balance = self.account_balance
         self.week_start_balance = self.account_balance
 
-        active_skip_h = get_param("SKIP_HOURS", SKIP_HOURS)
-        skip_str = ", ".join(f"{h}:00" for h in sorted(active_skip_h)) if active_skip_h else "ninguna"
         bal_str = f"{self.account_balance:.6f} {MARGIN_COIN}" if IS_COIN_M else f"{self.account_balance:,.2f} {MARGIN_COIN}"
         self.telegram.send(
             f"\U0001F680 <b>Bot V3 EthTop1 Started [{contract_type}]</b>\n"
@@ -890,7 +1291,6 @@ class TradingBot:
             f"<b>Margin:</b> {MARGIN_COIN}\n"
             f"<b>Leverage:</b> {LEVERAGE}x\n"
             f"<b>Mode:</b> {'PAPER' if PAPER_TRADING else 'LIVE'}\n"
-            f"<b>Skip hours UTC:</b> [{skip_str}]\n"
             f"<b>Balance:</b> {bal_str}\n"
             f"\n<b>Comandos:</b>\n"
             f"/start — Reanudar\n"
@@ -900,14 +1300,11 @@ class TradingBot:
         )
 
         while self.running:
-            self._skip_day_sleep = False
             try:
                 self.run_once()
             except Exception as e:
                 logger.error(f"Unhandled error: {e}", exc_info=True)
-            # Sleep longer on skip days without open position
-            sleep_time = 300 if self._skip_day_sleep else LOOP_INTERVAL_SECONDS
-            time.sleep(sleep_time)
+            time.sleep(LOOP_INTERVAL_SECONDS)
 
     def stop(self):
         self.running = False

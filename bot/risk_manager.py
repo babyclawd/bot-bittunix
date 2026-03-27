@@ -1,12 +1,12 @@
 """
-Risk Management Module V2 — Circuit Breakers + Half-Kelly.
+Risk Management Module V2 — Circuit Breakers + Trailing Stops.
 
 Core principles:
   - Multi-target TP with breakeven after TP1
-  - Half-Kelly dynamic position sizing
+  - Full-capital position sizing (100% margin)
   - Circuit breakers: daily loss, drawdown, consecutive losses
   - Dynamic leverage based on ATR volatility
-  - Position sizing based on account risk
+  - Pre/post-TP1 trailing stop management
 """
 import logging
 from dataclasses import dataclass
@@ -16,13 +16,14 @@ from bot.config import (
     MAX_RISK_PER_TRADE, MAX_OPEN_POSITIONS, LEVERAGE,
     ATR_SL_MULTIPLIER,
     LEVERAGE_LOW_VOL, LEVERAGE_MID_VOL, LEVERAGE_HIGH_VOL,
-    USE_HALF_KELLY, KELLY_LOOKBACK_TRADES,
-    MIN_KELLY_FRACTION, MAX_KELLY_FRACTION,
+    KELLY_LOOKBACK_TRADES,
     CIRCUIT_BREAKER_DAILY_LOSS, CIRCUIT_BREAKER_DRAWDOWN,
     CIRCUIT_BREAKER_MAX_DD, MAX_CONSECUTIVE_LOSSES,
     CIRCUIT_BREAKER_COOLDOWN_HOURS,
-    TRAILING_ATR_DISTANCE,
+    TRAILING_ATR_DISTANCE, TRAILING_ACTIVATION_ATR,
+    TRAILING_MIN_UPDATE_SECS,
     IS_COIN_M, CONTRACT_FACE_VALUE, MIN_CONTRACTS,
+    AI_MAX_DRAWDOWN_PCT,
 )
 from bot.strategy import TradeSignal, Signal
 
@@ -46,6 +47,7 @@ class TrailingStopState:
     """Tracks multi-target position management for live trading."""
     tp1_hit: bool = False
     tp2_hit: bool = False
+    trailing_active: bool = False          # NEW: trailing activated (pre or post TP1)
     current_stop: float = 0.0
     highest_price: float = 0.0
     lowest_price: float = 0.0
@@ -53,12 +55,16 @@ class TrailingStopState:
     tp1_price: float = 0.0
     tp2_price: float = 0.0
     trail_distance: float = 0.0
+    activation_price: float = 0.0          # NEW: price at which trailing activates
     side: str = ""
     entry_price: float = 0.0
     sl_distance: float = 0.0
+    atr: float = 0.0                       # NEW: stored ATR for dynamic calcs
     original_qty: float = 0.0
     remaining_qty: float = 0.0
     realized_pnl: float = 0.0
+    last_sl_update_time: float = 0.0       # NEW: timestamp of last exchange SL update
+    ema_exit_triggered: bool = False       # True when 30M EMA exit has been executed
 
 
 @dataclass
@@ -92,39 +98,8 @@ class RiskManager:
         self.trade_history: List[float] = []
 
     # ═══════════════════════════════════════════════
-    # HALF-KELLY POSITION SIZING
+    # POSITION SIZING
     # ═══════════════════════════════════════════════
-
-    def _calculate_kelly_fraction(self) -> float:
-        """
-        Calculate Half-Kelly fraction from recent trade history.
-        K% = W - (1-W)/R, then use half.
-        """
-        if not USE_HALF_KELLY or len(self.trade_history) < 10:
-            return self.max_risk
-
-        recent = self.trade_history[-KELLY_LOOKBACK_TRADES:]
-        wins = [p for p in recent if p > 0]
-        losses = [abs(p) for p in recent if p <= 0]
-
-        if not wins or not losses:
-            return self.max_risk
-
-        win_rate = len(wins) / len(recent)
-        avg_win = sum(wins) / len(wins)
-        avg_loss = sum(losses) / len(losses)
-
-        if avg_loss == 0:
-            return MAX_KELLY_FRACTION
-
-        rr_ratio = avg_win / avg_loss
-        kelly = win_rate - (1 - win_rate) / rr_ratio
-
-        # Half-Kelly for safety
-        half_kelly = kelly / 2
-
-        result = max(MIN_KELLY_FRACTION, min(MAX_KELLY_FRACTION, half_kelly))
-        return result
 
     def calculate_position_size(
         self,
@@ -132,13 +107,10 @@ class RiskManager:
         account_balance: float,
         current_open_positions: int = 0,
     ) -> PositionSizing:
-        """Calculate position size based on risk parameters and Kelly.
+        """Calculate position size based on risk parameters.
 
         For USDT-M: balance in USDT, qty in ETH (decimals)
-        For Coin-M:  balance in ETH, qty in contracts (integers, min 100)
-            Each contract = $1 USD face value
-            contracts = balance_eth * price * leverage
-            margin = contracts / (price * leverage) in ETH
+        For Coin-M:  balance in ETH, qty in contracts (integers)
         """
         sizing = PositionSizing(leverage=self.leverage)
 
@@ -164,7 +136,7 @@ class RiskManager:
             sizing.rejection_reason = "Stop loss distance is zero"
             return sizing
 
-        risk_fraction = self._calculate_kelly_fraction()
+        risk_fraction = self.max_risk
 
         if self.circuit_breaker.drawdown_triggered:
             risk_fraction *= 0.5
@@ -219,10 +191,17 @@ class RiskManager:
         return sizing
 
     def record_trade(self, pnl: float):
-        """Record trade P&L for Kelly calculation."""
+        """Record trade P&L for history tracking."""
         self.trade_history.append(pnl)
         if len(self.trade_history) > KELLY_LOOKBACK_TRADES * 2:
             self.trade_history = self.trade_history[-KELLY_LOOKBACK_TRADES:]
+
+    def check_max_drawdown(self, current_balance: float, peak_balance: float) -> bool:
+        """Return True if drawdown >= AI_MAX_DRAWDOWN_PCT (hard stop)."""
+        if peak_balance <= 0:
+            return False
+        drawdown = (peak_balance - current_balance) / peak_balance
+        return drawdown >= AI_MAX_DRAWDOWN_PCT
 
     # ═══════════════════════════════════════════════
     # CIRCUIT BREAKERS
@@ -293,9 +272,16 @@ class RiskManager:
         sl_distance = abs(entry_price - stop_loss)
         trail_distance = atr * TRAILING_ATR_DISTANCE
 
+        # Calculate activation price: entry ± TRAILING_ACTIVATION_ATR * ATR
+        if side == "BUY":
+            activation_price = entry_price + (TRAILING_ACTIVATION_ATR * atr)
+        else:
+            activation_price = entry_price - (TRAILING_ACTIVATION_ATR * atr)
+
         state = TrailingStopState(
             tp1_hit=False,
             tp2_hit=False,
+            trailing_active=False,
             current_stop=stop_loss,
             highest_price=entry_price if side == "BUY" else 0,
             lowest_price=entry_price if side == "SELL" else float("inf"),
@@ -303,18 +289,23 @@ class RiskManager:
             tp1_price=tp1_price,
             tp2_price=tp2_price,
             trail_distance=trail_distance,
+            activation_price=activation_price,
             side=side,
             entry_price=entry_price,
             sl_distance=sl_distance,
+            atr=atr,
             original_qty=quantity,
             remaining_qty=quantity,
             realized_pnl=0.0,
+            last_sl_update_time=0.0,
         )
 
         self.trailing_stops[position_id] = state
         logger.info(
-            f"Multi-target system initialized for {position_id}: "
-            f"TP1={tp1_price:.2f}, TP2={tp2_price:.2f}, SL={stop_loss:.2f}"
+            f"Trailing system initialized for {position_id}: "
+            f"TP1={tp1_price:.2f}, TP2={tp2_price:.2f}, SL={stop_loss:.2f}, "
+            f"Trail activation={activation_price:.2f} ({TRAILING_ACTIVATION_ATR} ATR), "
+            f"Trail distance={trail_distance:.2f} ({TRAILING_ATR_DISTANCE} ATR)"
         )
         return state
 
@@ -323,28 +314,78 @@ class RiskManager:
     ) -> dict:
         """
         Update multi-target position. Returns action dict.
+
+        Possible actions:
+          - {"action": "none"}                             — no change
+          - {"action": "update_sl", "new_sl": float}       — move SL on exchange
+          - {"action": "close_partial", "qty": float, "reason": str}  — close part at TP1
+          - {"action": "close_all", "qty": float, "reason": str}     — close everything
         """
+        import time as _time
+
         state = self.trailing_stops.get(position_id)
         if state is None:
             return {"action": "none"}
+
+        now = _time.time()
 
         if state.side == "BUY":
             state.highest_price = max(state.highest_price, current_price)
 
             if not state.tp1_hit:
+                # ── PRE-TP1: Check trailing activation ──
+                if not state.trailing_active and current_price >= state.activation_price:
+                    state.trailing_active = True
+                    logger.info(
+                        f"TRAILING ACTIVATED (pre-TP1) at ${current_price:.2f} "
+                        f"(activation threshold: ${state.activation_price:.2f})"
+                    )
+
+                # ── PRE-TP1: Update trailing SL if active ──
+                if state.trailing_active:
+                    new_sl = state.highest_price - state.trail_distance
+                    # Ratchet: never lower the SL
+                    new_sl = max(new_sl, state.current_stop)
+                    # Ensure at least breakeven
+                    new_sl = max(new_sl, state.entry_price)
+
+                    if new_sl > state.current_stop:
+                        old_sl = state.current_stop
+                        state.current_stop = new_sl
+                        # Throttle API updates
+                        if now - state.last_sl_update_time >= TRAILING_MIN_UPDATE_SECS:
+                            state.last_sl_update_time = now
+                            return {"action": "update_sl", "new_sl": new_sl}
+
+                # ── PRE-TP1: Check TP1 hit ──
                 if current_price >= state.tp1_price:
                     from bot.config import TP1_CLOSE_PCT, BREAKEVEN_BUFFER_ATR
                     close_qty = state.original_qty * TP1_CLOSE_PCT
                     state.tp1_hit = True
                     state.remaining_qty -= close_qty
-                    state.current_stop = state.entry_price + (state.sl_distance * BREAKEVEN_BUFFER_ATR)
+                    # Move SL to breakeven + buffer
+                    be_sl = state.entry_price + (state.sl_distance * BREAKEVEN_BUFFER_ATR)
+                    state.current_stop = max(state.current_stop, be_sl)
+                    state.trailing_active = True  # Ensure trailing is on after TP1
+                    if state.remaining_qty <= 0.000001:
+                        return {"action": "close_all", "qty": state.original_qty, "reason": "TP1 (100%)"}
                     return {"action": "close_partial", "qty": close_qty, "reason": "TP1"}
 
+                # ── PRE-TP1: Check SL hit ──
                 if current_price <= state.current_stop:
                     return {"action": "close_all", "qty": state.remaining_qty, "reason": "Stop Loss"}
+
             else:
+                # ── POST-TP1: Trailing on remaining quantity ──
                 trailing_sl = state.highest_price - state.trail_distance
-                state.current_stop = max(state.current_stop, trailing_sl)
+                trailing_sl = max(trailing_sl, state.current_stop)  # Ratchet
+                trailing_sl = max(trailing_sl, state.entry_price)   # At least breakeven
+
+                if trailing_sl > state.current_stop:
+                    state.current_stop = trailing_sl
+                    if now - state.last_sl_update_time >= TRAILING_MIN_UPDATE_SECS:
+                        state.last_sl_update_time = now
+                        return {"action": "update_sl", "new_sl": trailing_sl}
 
                 if current_price >= state.tp2_price:
                     return {"action": "close_all", "qty": state.remaining_qty, "reason": "TP2"}
@@ -357,19 +398,56 @@ class RiskManager:
             state.lowest_price = min(state.lowest_price, current_price)
 
             if not state.tp1_hit:
+                # ── PRE-TP1: Check trailing activation ──
+                if not state.trailing_active and current_price <= state.activation_price:
+                    state.trailing_active = True
+                    logger.info(
+                        f"TRAILING ACTIVATED (pre-TP1) at ${current_price:.2f} "
+                        f"(activation threshold: ${state.activation_price:.2f})"
+                    )
+
+                # ── PRE-TP1: Update trailing SL if active ──
+                if state.trailing_active:
+                    new_sl = state.lowest_price + state.trail_distance
+                    # Ratchet: never raise the SL for shorts
+                    new_sl = min(new_sl, state.current_stop)
+                    # Ensure at least breakeven
+                    new_sl = min(new_sl, state.entry_price)
+
+                    if new_sl < state.current_stop:
+                        state.current_stop = new_sl
+                        if now - state.last_sl_update_time >= TRAILING_MIN_UPDATE_SECS:
+                            state.last_sl_update_time = now
+                            return {"action": "update_sl", "new_sl": new_sl}
+
+                # ── PRE-TP1: Check TP1 hit ──
                 if current_price <= state.tp1_price:
                     from bot.config import TP1_CLOSE_PCT, BREAKEVEN_BUFFER_ATR
                     close_qty = state.original_qty * TP1_CLOSE_PCT
                     state.tp1_hit = True
                     state.remaining_qty -= close_qty
-                    state.current_stop = state.entry_price - (state.sl_distance * BREAKEVEN_BUFFER_ATR)
+                    be_sl = state.entry_price - (state.sl_distance * BREAKEVEN_BUFFER_ATR)
+                    state.current_stop = min(state.current_stop, be_sl)
+                    state.trailing_active = True
+                    if state.remaining_qty <= 0.000001:
+                        return {"action": "close_all", "qty": state.original_qty, "reason": "TP1 (100%)"}
                     return {"action": "close_partial", "qty": close_qty, "reason": "TP1"}
 
+                # ── PRE-TP1: Check SL hit ──
                 if current_price >= state.current_stop:
                     return {"action": "close_all", "qty": state.remaining_qty, "reason": "Stop Loss"}
+
             else:
+                # ── POST-TP1: Trailing on remaining quantity ──
                 trailing_sl = state.lowest_price + state.trail_distance
-                state.current_stop = min(state.current_stop, trailing_sl)
+                trailing_sl = min(trailing_sl, state.current_stop)  # Ratchet
+                trailing_sl = min(trailing_sl, state.entry_price)   # At least breakeven
+
+                if trailing_sl < state.current_stop:
+                    state.current_stop = trailing_sl
+                    if now - state.last_sl_update_time >= TRAILING_MIN_UPDATE_SECS:
+                        state.last_sl_update_time = now
+                        return {"action": "update_sl", "new_sl": trailing_sl}
 
                 if current_price <= state.tp2_price:
                     return {"action": "close_all", "qty": state.remaining_qty, "reason": "TP2"}
@@ -383,11 +461,46 @@ class RiskManager:
     def remove_trailing_stop(self, position_id: str):
         self.trailing_stops.pop(position_id, None)
 
-    def get_dynamic_leverage(self, atr_pct: float) -> int:
-        """Dynamic leverage based on current volatility."""
-        if atr_pct < 0.02:
-            return LEVERAGE_LOW_VOL
-        elif atr_pct < 0.04:
-            return LEVERAGE_MID_VOL
+    def get_dynamic_leverage(self, atr_pct: float, signal_score: float = 0.0) -> int:
+        """
+        Dynamic leverage based on signal confidence AND volatility.
+
+        Two factors determine leverage:
+        1. Signal score (quality) — higher score = more indicators confirm = more leverage
+        2. ATR volatility (risk) — higher vol = reduce leverage as cap
+
+        Final leverage = min(confidence_leverage, volatility_cap)
+        This ensures high-confidence trades get max leverage BUT volatile markets
+        force a cap regardless of signal quality.
+        """
+        from bot.config import (
+            LEVERAGE_LOW_CONFIDENCE, LEVERAGE_MID_CONFIDENCE,
+            LEVERAGE_HIGH_CONFIDENCE, LEVERAGE_MAX_CONFIDENCE,
+        )
+
+        # Step 1: Confidence-based leverage (from signal quality)
+        if signal_score >= 12.0:
+            confidence_lev = LEVERAGE_MAX_CONFIDENCE   # 20x — everything aligns
+        elif signal_score >= 10.0:
+            confidence_lev = LEVERAGE_HIGH_CONFIDENCE   # 12x — strong
+        elif signal_score >= 8.0:
+            confidence_lev = LEVERAGE_MID_CONFIDENCE    # 7x — decent
         else:
-            return LEVERAGE_HIGH_VOL
+            confidence_lev = LEVERAGE_LOW_CONFIDENCE    # 3x — weak, be careful
+
+        # Step 2: Volatility cap (market conditions)
+        if atr_pct < 0.02:
+            vol_cap = LEVERAGE_LOW_VOL       # Calm market → can go higher
+        elif atr_pct < 0.04:
+            vol_cap = LEVERAGE_MID_VOL       # Normal vol
+        else:
+            vol_cap = LEVERAGE_HIGH_VOL      # High vol → force low leverage
+
+        # Final: use the minimum of both (safety wins)
+        final_lev = min(confidence_lev, vol_cap)
+
+        logger.info(
+            f"Dynamic leverage: score={signal_score:.1f} → {confidence_lev}x, "
+            f"ATR={atr_pct:.3f} → cap {vol_cap}x, FINAL={final_lev}x"
+        )
+        return max(3, final_lev)  # Never below 3x

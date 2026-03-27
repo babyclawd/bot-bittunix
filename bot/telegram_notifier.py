@@ -47,6 +47,8 @@ class TelegramBot:
         self.on_regime: Optional[Callable] = None
         self.on_ai: Optional[Callable] = None
         self.on_config: Optional[Callable] = None
+        self.on_golive: Optional[Callable] = None
+        self.on_shadow: Optional[Callable] = None
 
         # Anti-spam: track last messages to avoid duplicates
         self._last_messages: Dict[str, float] = {}  # hash -> timestamp
@@ -186,6 +188,18 @@ class TelegramBot:
             else:
                 self.send("\U0001F527 Config no disponible")
 
+        elif cmd == "/golive":
+            if self.on_golive:
+                self.on_golive()
+            else:
+                self.send("AI Engine no disponible")
+
+        elif cmd == "/shadow":
+            if self.on_shadow:
+                self.on_shadow()
+            else:
+                self.send("AI Engine no disponible")
+
         elif cmd.startswith("/"):
             self.send(
                 "\U0001F4CB <b>Comandos disponibles:</b>\n\n"
@@ -199,7 +213,10 @@ class TelegramBot:
                 "/regime — Regimen de mercado actual\n\n"
                 "<b>AI + Optimizacion:</b>\n"
                 "/ai — Pedir analisis DeepSeek ahora\n"
-                "/optimize — Forzar optimizacion Optuna\n"
+                "/optimize — Forzar optimizacion Optuna\n\n"
+                "<b>AI Engine:</b>\n"
+                "/golive — Activar trading real (salir de shadow)\n"
+                "/shadow — Volver a modo simulado\n"
             )
 
     # ── Formatted Notifications ───────────────────────────
@@ -231,7 +248,23 @@ class TelegramBot:
     def notify_order_executed(
         self, side: str, symbol: str, qty: float, price: float,
         sl: float, tp: float, margin: float,
+        leverage: int = 0, signal_score: float = 0, max_score: float = 14,
     ):
+        # R:R calculation
+        risk = abs(price - sl) if sl else 0
+        reward = abs(tp - price) if tp else 0
+        rr = reward / risk if risk > 0 else 0
+
+        # Leverage confidence tier
+        if leverage >= 15:
+            lev_tier = "EXCEPTIONAL"
+        elif leverage >= 10:
+            lev_tier = "HIGH"
+        elif leverage >= 7:
+            lev_tier = "MEDIUM"
+        else:
+            lev_tier = "LOW"
+
         msg = (
             f"\U00002705 <b>ORDER EXECUTED</b>\n"
             f"<b>Side:</b> {side} {symbol}\n"
@@ -239,7 +272,10 @@ class TelegramBot:
             f"<b>Price:</b> ${price:,.2f}\n"
             f"\U0001F6D1 <b>SL:</b> ${sl:,.2f}\n"
             f"\U0001F3AF <b>TP:</b> ${tp:,.2f}\n"
-            f"<b>Margin:</b> ${margin:,.2f}"
+            f"<b>R:R:</b> {rr:.2f}:1\n"
+            f"<b>Margin:</b> ${margin:,.2f}\n\n"
+            f"\U0001F4CA <b>Signal:</b> {signal_score:.1f}/{max_score:.0f}\n"
+            f"\U00002696 <b>Leverage:</b> {leverage}x ({lev_tier} confidence)"
         )
         self.send(msg)
 
@@ -347,10 +383,3 @@ class TelegramBot:
         )
         self.send(msg)
 
-    def notify_day_skip(self, day_name: str):
-        msg = (
-            f"\U0001F4C5 <b>SKIP DAY: {day_name}</b>\n"
-            f"No se abren trades hoy (filtro de dia).\n"
-            f"Posiciones abiertas siguen siendo gestionadas."
-        )
-        self.send(msg)
